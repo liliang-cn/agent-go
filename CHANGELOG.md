@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `cortexbridge.WorkflowRunner` runs a workflow graph held in CortexDB's
+  workflow store: N workers claim ready nodes, make their calls and report.
+  A reasoning node asks the model for its output schema, and under the
+  replanning policy may return a patch to the nodes not yet started; a
+  decision node is offered only its declared branches, as an enum; a
+  validation node returns a verdict; an execution node calls its one tool
+  between `StartWorkflowToolCall` and `EndWorkflowToolCall`, or through the
+  store for CortexDB's own graph_write tools. `WithWorkflowNode` replaces the
+  default for one node. Example: `examples/workflow-graph`.
+- `cortexbridge.ExecutionObserver` writes an agent's runs into CortexDB's
+  execution graph as they happen: model turns as LLMCall steps, tool calls as
+  ToolCall steps, sub-agents as SubAgent steps, joined in the order outputs
+  were consumed.
+
 ## [3.85.0] - 2026-11-27
 
 ### Added

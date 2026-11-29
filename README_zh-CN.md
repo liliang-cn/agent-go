@@ -150,7 +150,7 @@ pkg/providers     OpenAI 兼容 provider、LLMPool
 pkg/pool          provider 池、token 计数、上下文窗口、内置联网搜索
 pkg/memory        记忆服务、BaseStore、memorystoretest
 pkg/store         SQLite 存储、记忆后端插件
-pkg/cortexbridge  CortexDB 工具、RunMemory
+pkg/cortexbridge  CortexDB 工具、RunMemory、WorkflowRunner、ExecutionObserver
 pkg/mcp           MCP 客户端与服务端
 pkg/skills        技能加载与排序
 pkg/rag           文档检索

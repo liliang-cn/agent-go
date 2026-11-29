@@ -151,7 +151,7 @@ pkg/providers     OpenAI-compatible providers, LLMPool
 pkg/pool          provider pool, token counting, context windows, native web search
 pkg/memory        memory service, BaseStore, memorystoretest
 pkg/store         SQLite storage, memory store plugins
-pkg/cortexbridge  CortexDB tools, RunMemory
+pkg/cortexbridge  CortexDB tools, RunMemory, WorkflowRunner, ExecutionObserver
 pkg/mcp           MCP client and servers
 pkg/skills        skill loading and ranking
 pkg/rag           document retrieval
