@@ -165,8 +165,8 @@ github.com/ledongthuc/pdf v0.0.0-20220302134840-0c2507a12d80 h1:6Yzfa6GP0rIo/kUL
 github.com/ledongthuc/pdf v0.0.0-20220302134840-0c2507a12d80/go.mod h1:imJHygn/1yfhB7XSJJKlFZKl/J+dCPAknuiaGOshXAs=
 github.com/liliang-cn/agentexec v0.6.0 h1:AdCAUb+8EeYNR5333V04/MN1G7RQLAQkbZdpTHNCwBE=
 github.com/liliang-cn/agentexec v0.6.0/go.mod h1:Lt1DVrf3IX0u/2B4YokbMOfQElXKN4bd1xgKNI4acIo=
-github.com/liliang-cn/cortexdb/v2 v2.177.0 h1:oQpeX8DetiF8TOKo20DHN+MI8OsXSIuj5xcyF2a9fPs=
-github.com/liliang-cn/cortexdb/v2 v2.177.0/go.mod h1:StaQbxeBEzjmqwjupApn0et2WHPyrDjWcMx1Ii4xaos=
+github.com/liliang-cn/cortexdb/v2 v2.181.0 h1:mY1OjK62W9qGLDITf3i+EwKxT7LuslDfdQnSCpr3ut0=
+github.com/liliang-cn/cortexdb/v2 v2.181.0/go.mod h1:StaQbxeBEzjmqwjupApn0et2WHPyrDjWcMx1Ii4xaos=
 github.com/liliang-cn/mcp-swagger-server v1.3.0 h1:PFnm9mSbjVoFv4AelRzmHuxuuJXI8QRUYVeYmjkpsPw=
 github.com/liliang-cn/mcp-swagger-server v1.3.0/go.mod h1:xci2K+i6OU3pMeb/hQOialGiIUrMS38ZswQdOFoRraw=
 github.com/liliang-cn/pipeit v0.1.0 h1:ZU5hkL5SXr6vHtn/gcJBX9i55l0HM4rVsYTfxqn5M34=
