@@ -43,19 +43,42 @@ import (
 //	    cortexbridge.WithWorkflowWorkers(4))
 //	inst, err := runner.Start(ctx, cortexdb.WorkflowStartRequest{Workflow: "research", Input: in})
 type WorkflowRunner struct {
-	db           *cortexdb.DB
-	model        StructuredGenerator
-	tools        map[string]ToolFunc
-	nodes        map[string]NodeFunc
-	approve      ApprovalFunc
-	systemPrompt string
-	tracer       trace.Tracer
-	workers      int
-	worker       string
-	idle         time.Duration
-	logger       *slog.Logger
-	modelOpt     *domain.GenerationOptions
+	db              *cortexdb.DB
+	model           StructuredGenerator
+	tools           map[string]ToolFunc
+	nodes           map[string]NodeFunc
+	approve         ApprovalFunc
+	systemPrompt    string
+	tracer          trace.Tracer
+	workers         int
+	worker          string
+	idle            time.Duration
+	logger          *slog.Logger
+	modelOpt        *domain.GenerationOptions
+	clusterFailover bool
+	clusterMinTrust float64
+	taintPolicy     TaintPolicy
+	untrustedInputs map[string]bool
+
+	taintMu      sync.RWMutex
+	taintedNodes map[string]map[string]string // instanceID -> nodeID -> reason
 }
+
+// TaintPolicy controls Information Flow Control (IFC) enforcement when a
+// workflow node processes tainted data from untrusted workflow inputs or
+// untrusted tool outputs (WorkflowDataUntrusted).
+type TaintPolicy string
+
+const (
+	// TaintPolicyOff disables IFC taint enforcement (default).
+	TaintPolicyOff TaintPolicy = ""
+	// TaintPolicyRequireApproval escalates external/write tool invocations on
+	// tainted nodes through the approval gate even if RequiresApproval is false.
+	TaintPolicyRequireApproval TaintPolicy = "require_approval"
+	// TaintPolicyBlockExternal deterministically blocks external-effect tool
+	// invocations on tainted nodes with ErrTaintViolation and records an audit decision.
+	TaintPolicyBlockExternal TaintPolicy = "block_external"
+)
 
 // ApprovalFunc authorizes invoking a registered workflow tool whose capability
 // declares RequiresApproval: true. Returning a non-nil error blocks execution
@@ -65,6 +88,10 @@ type ApprovalFunc func(ctx context.Context, claim cortexdb.WorkflowClaim, tool c
 // ErrApprovalRequired is returned when a workflow node attempts to invoke a
 // tool with RequiresApproval: true and no ApprovalFunc was configured.
 var ErrApprovalRequired = errors.New("cortexbridge: workflow tool requires approval")
+
+// ErrTaintViolation is returned when Information Flow Control (IFC) blocks a
+// tainted node from invoking an external-effect tool under TaintPolicyBlockExternal.
+var ErrTaintViolation = errors.New("cortexbridge: tainted data flow blocked by IFC policy")
 
 // StructuredGenerator is the model a runner asks: any agent-go generator
 // (an LLM service, a pool) has this method.
@@ -185,10 +212,58 @@ func WithWorkflowTracer(tp trace.TracerProvider) WorkflowOption {
 	}
 }
 
+// WithWorkflowClusterFailover enables automatic failover to trust-ranked peers
+// in the same functional cluster (WorkflowTool.Cluster / IN_CLUSTER) when a
+// tool invocation fails at runtime.
+func WithWorkflowClusterFailover(enabled bool) WorkflowOption {
+	return func(r *WorkflowRunner) { r.clusterFailover = enabled }
+}
+
+// WithWorkflowClusterMinTrust sets the minimum verification-based trust_score
+// floor (0..1) required for functional cluster failover candidates.
+func WithWorkflowClusterMinTrust(minTrust float64) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if minTrust >= 0 && minTrust <= 1 {
+			r.clusterMinTrust = minTrust
+		}
+	}
+}
+
+// WithWorkflowTaintPolicy configures Information Flow Control (IFC) taint
+// tracking across workflow DAG nodes.
+func WithWorkflowTaintPolicy(policy TaintPolicy) WorkflowOption {
+	return func(r *WorkflowRunner) { r.taintPolicy = policy }
+}
+
+// WithWorkflowUntrustedInputs marks the named top-level workflow input keys as
+// untrusted IFC taint sources. Any node that binds or consumes them becomes
+// tainted and propagates taint to downstream nodes in the DAG.
+func WithWorkflowUntrustedInputs(keys ...string) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if r.untrustedInputs == nil {
+			r.untrustedInputs = map[string]bool{}
+		}
+		for _, k := range keys {
+			if k = strings.TrimSpace(k); k != "" {
+				r.untrustedInputs[k] = true
+			}
+		}
+	}
+}
+
 // NewWorkflowRunner makes a runner over a CortexDB handle.
 func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner {
-	r := &WorkflowRunner{db: db, tools: map[string]ToolFunc{}, nodes: map[string]NodeFunc{},
-		workers: 4, worker: "agent-go", idle: 200 * time.Millisecond, logger: slog.Default()}
+	r := &WorkflowRunner{
+		db:              db,
+		tools:           map[string]ToolFunc{},
+		nodes:           map[string]NodeFunc{},
+		workers:         4,
+		worker:          "agent-go",
+		idle:            200 * time.Millisecond,
+		logger:          slog.Default(),
+		untrustedInputs: map[string]bool{},
+		taintedNodes:    map[string]map[string]string{},
+	}
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -196,6 +271,24 @@ func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner 
 		r.tracer = otel.GetTracerProvider().Tracer("agent-go/cortexbridge/workflow")
 	}
 	return r
+}
+
+// PlanChain delegates to CortexDB's vertical capability I/O dependency planner
+// to compute an ordered multi-step tool chain from available DataTypes.
+func (r *WorkflowRunner) PlanChain(ctx context.Context, req cortexdb.CapabilityPlanChainRequest) (*cortexdb.CapabilityPlanChainResponse, error) {
+	return r.db.PlanCapabilityChain(ctx, req)
+}
+
+// DiscoverSkills delegates to CortexDB's SkillNet five-dimensional
+// quality-gated skill retrieval with L1/L2 progressive disclosure.
+func (r *WorkflowRunner) DiscoverSkills(ctx context.Context, req cortexdb.SkillDiscoverRequest) (*cortexdb.SkillDiscoverResponse, error) {
+	return r.db.DiscoverSkills(ctx, req)
+}
+
+// SuggestComposites delegates to CortexDB's COLT co-use analyzer to surface
+// frequently co-invoked tool pairs.
+func (r *WorkflowRunner) SuggestComposites(ctx context.Context, req cortexdb.CapabilitySuggestCompositesRequest) (*cortexdb.CapabilitySuggestCompositesResponse, error) {
+	return r.db.SuggestCompositeCapabilities(ctx, req)
 }
 
 // Start starts an instance and runs it to the end.
@@ -334,6 +427,13 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 	ctx = propagateCortexTrace(ctx)
 
 	run := &NodeRun{Claim: c, runner: r}
+	if taintReason := r.resolveInitialNodeTaint(ctx, c); taintReason != "" {
+		run.markTainted(taintReason)
+		span.SetAttributes(
+			attribute.Bool("workflow.ifc.tainted", true),
+			attribute.String("workflow.ifc.taint_reason", taintReason),
+		)
+	}
 	fn := r.nodes[c.NodeID]
 	if fn == nil {
 		fn = r.defaultNode(c.Kind)
@@ -414,6 +514,101 @@ type NodeRun struct {
 	cachedTokens     int
 	lastCallTokens   int64
 	model            string
+	taintReason      string
+}
+
+// IsTainted reports whether this node has processed untrusted data under IFC
+// taint tracking (either inherited from upstream nodes/inputs or returned by
+// an untrusted tool).
+func (n *NodeRun) IsTainted() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.taintReason != ""
+}
+
+// TaintReason returns why this node is marked tainted, or "" when clean.
+func (n *NodeRun) TaintReason() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.taintReason
+}
+
+func (n *NodeRun) markTainted(reason string) {
+	if reason == "" {
+		return
+	}
+	n.mu.Lock()
+	if n.taintReason == "" {
+		n.taintReason = reason
+	}
+	n.mu.Unlock()
+	n.runner.setNodeTaint(n.Claim.InstanceID, n.Claim.NodeID, reason)
+}
+
+func (r *WorkflowRunner) setNodeTaint(instanceID, nodeID, reason string) {
+	if instanceID == "" || nodeID == "" || reason == "" {
+		return
+	}
+	r.taintMu.Lock()
+	defer r.taintMu.Unlock()
+	if r.taintedNodes[instanceID] == nil {
+		r.taintedNodes[instanceID] = map[string]string{}
+	}
+	if _, exists := r.taintedNodes[instanceID][nodeID]; !exists {
+		r.taintedNodes[instanceID][nodeID] = reason
+	}
+}
+
+func (r *WorkflowRunner) getNodeTaint(instanceID, nodeID string) string {
+	r.taintMu.RLock()
+	defer r.taintMu.RUnlock()
+	if m := r.taintedNodes[instanceID]; m != nil {
+		return m[nodeID]
+	}
+	return ""
+}
+
+// resolveInitialNodeTaint determines whether a newly claimed node starts out
+// tainted from untrusted workflow inputs or tainted upstream DAG parents.
+func (r *WorkflowRunner) resolveInitialNodeTaint(ctx context.Context, c cortexdb.WorkflowClaim) string {
+	if existing := r.getNodeTaint(c.InstanceID, c.NodeID); existing != "" {
+		return existing
+	}
+	for k := range r.untrustedInputs {
+		if _, present := c.Input[k]; present {
+			return "untrusted input " + k
+		}
+	}
+	// Check upstream DAG dependencies and explicit input bindings from the instance definition.
+	inst, err := r.db.GetWorkflowInstance(ctx, c.InstanceID)
+	if err != nil {
+		return ""
+	}
+	for _, node := range inst.Nodes {
+		if node.ID != c.NodeID {
+			continue
+		}
+		for _, src := range node.Bind {
+			if rest, ok := strings.CutPrefix(src, "input."); ok {
+				topKey, _, _ := strings.Cut(rest, ".")
+				if r.untrustedInputs[topKey] {
+					return "untrusted input " + topKey
+				}
+			}
+			if parentID, _, ok := strings.Cut(src, "."); ok && parentID != "input" {
+				if reason := r.getNodeTaint(c.InstanceID, parentID); reason != "" {
+					return fmt.Sprintf("propagated from %s (%s)", parentID, reason)
+				}
+			}
+		}
+		for _, parentID := range node.After {
+			if reason := r.getNodeTaint(c.InstanceID, parentID); reason != "" {
+				return fmt.Sprintf("propagated from %s (%s)", parentID, reason)
+			}
+		}
+		break
+	}
+	return ""
 }
 
 func (n *NodeRun) recordUsage(u *domain.TokenUsage, model string) {
@@ -465,30 +660,24 @@ func (n *NodeRun) Call(ctx context.Context, tool string, args map[string]any) (a
 	ctx = propagateCortexTrace(ctx)
 
 	start := cortexdb.WorkflowToolCallStart{InstanceID: n.Claim.InstanceID, NodeID: n.Claim.NodeID, Lease: n.Claim.Lease, Tool: tool, Args: args}
-	if hasSpec && spec.RequiresApproval {
-		if r.approve == nil {
-			err := fmt.Errorf("%w: %s (pass WithWorkflowApproval)", ErrApprovalRequired, spec.Name)
-			n.recordApprovalAudit(ctx, span, spec, args, "denied", err.Error())
+	if hasSpec {
+		if err := n.enforceToolGates(ctx, span, spec, args); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, err
 		}
-		if err := r.approve(ctx, n.Claim, spec, args); err != nil {
-			deniedErr := fmt.Errorf("approval denied for %s: %w", spec.Name, err)
-			n.recordApprovalAudit(ctx, span, spec, args, "denied", err.Error())
-			span.RecordError(deniedErr)
-			span.SetStatus(codes.Error, deniedErr.Error())
-			return nil, deniedErr
-		}
-		n.recordApprovalAudit(ctx, span, spec, args, "approved", "")
 	}
 	if _, ok := r.tools[name]; !ok && n.toolKind(name) == cortexdb.WorkflowToolGraphWrite {
 		res, err := r.db.InvokeWorkflowTool(ctx, start)
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
+			return nil, err
 		}
-		return res, err
+		if hasSpec && spec.DataTrust == cortexdb.WorkflowDataUntrusted {
+			n.markTainted("untrusted tool " + spec.Name)
+		}
+		return res, nil
 	}
 	fn, ok := r.tools[name]
 	if !ok {
@@ -498,11 +687,169 @@ func (n *NodeRun) Call(ctx context.Context, tool string, args map[string]any) (a
 		return nil, err
 	}
 	res, err := n.callWith(ctx, tool, args, fn)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+	if err == nil {
+		if hasSpec && spec.DataTrust == cortexdb.WorkflowDataUntrusted {
+			n.markTainted("untrusted tool " + spec.Name)
+		}
+		return res, nil
 	}
-	return res, err
+
+	// Attempt functional cluster failover to trust-ranked peers when enabled.
+	if r.clusterFailover && hasSpec && spec.Cluster != "" {
+		if altRes, handled, altErr := n.tryClusterFailover(ctx, span, spec, args, err); handled {
+			if altErr != nil {
+				span.RecordError(altErr)
+				span.SetStatus(codes.Error, altErr.Error())
+				return nil, altErr
+			}
+			return altRes, nil
+		}
+	}
+
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+	return nil, err
+}
+
+// enforceToolGates enforces Information Flow Control (IFC) taint policies and
+// capability approval gates before a tool is invoked.
+func (n *NodeRun) enforceToolGates(ctx context.Context, span trace.Span, spec cortexdb.WorkflowTool, args map[string]any) error {
+	r := n.runner
+	requireApproval := spec.RequiresApproval
+	taintReason := n.TaintReason()
+
+	if taintReason != "" && r.taintPolicy != TaintPolicyOff {
+		effect := spec.Effect
+		if effect == "" && spec.Kind == cortexdb.WorkflowToolAPI {
+			effect = cortexdb.WorkflowEffectExternal
+		}
+		switch r.taintPolicy {
+		case TaintPolicyBlockExternal:
+			if effect == cortexdb.WorkflowEffectExternal {
+				err := fmt.Errorf("%w: tool %s (effect=%s) blocked on tainted node %s (%s)",
+					ErrTaintViolation, spec.Name, effect, n.Claim.NodeID, taintReason)
+				span.AddEvent("workflow.taint_blocked", trace.WithAttributes(
+					attribute.String("workflow.tool.name", spec.Name),
+					attribute.String("workflow.ifc.taint_reason", taintReason),
+				))
+				n.recordDecisionAudit(ctx, span, "ifc_taint", spec, args, "denied", err.Error())
+				return err
+			}
+		case TaintPolicyRequireApproval:
+			if effect == cortexdb.WorkflowEffectExternal || effect == cortexdb.WorkflowEffectWrite {
+				requireApproval = true
+				span.AddEvent("workflow.taint_escalated", trace.WithAttributes(
+					attribute.String("workflow.tool.name", spec.Name),
+					attribute.String("workflow.ifc.taint_reason", taintReason),
+				))
+			}
+		}
+	}
+
+	if !requireApproval {
+		return nil
+	}
+	auditReason := ""
+	if taintReason != "" && r.taintPolicy == TaintPolicyRequireApproval {
+		auditReason = "tainted data escalation: " + taintReason
+	}
+	if r.approve == nil {
+		err := fmt.Errorf("%w: %s (pass WithWorkflowApproval)", ErrApprovalRequired, spec.Name)
+		if auditReason != "" {
+			err = fmt.Errorf("%w (%s)", err, auditReason)
+		}
+		n.recordApprovalAudit(ctx, span, spec, args, "denied", err.Error())
+		return err
+	}
+	if err := r.approve(ctx, n.Claim, spec, args); err != nil {
+		deniedErr := fmt.Errorf("approval denied for %s: %w", spec.Name, err)
+		reason := err.Error()
+		if auditReason != "" {
+			reason = auditReason + "; " + reason
+		}
+		n.recordApprovalAudit(ctx, span, spec, args, "denied", reason)
+		return deniedErr
+	}
+	n.recordApprovalAudit(ctx, span, spec, args, "approved", auditReason)
+	return nil
+}
+
+// tryClusterFailover queries CortexDB's vertical capability graph for
+// trust-ranked peers in the same functional cluster and invokes the best
+// available backup tool.
+func (n *NodeRun) tryClusterFailover(ctx context.Context, span trace.Span, failedSpec cortexdb.WorkflowTool, args map[string]any, primaryErr error) (any, bool, error) {
+	r := n.runner
+	disc, err := r.db.DiscoverCapabilities(ctx, cortexdb.CapabilityDiscoverRequest{
+		Cluster:  failedSpec.Cluster,
+		MinTrust: r.clusterMinTrust,
+	})
+	if err != nil || disc == nil {
+		return nil, false, nil
+	}
+	var lastErr error
+	attempted := false
+	for _, cand := range disc.Capabilities {
+		if cand.Name == failedSpec.Name {
+			continue
+		}
+		altFn, ok := r.tools[cand.Name]
+		if !ok {
+			continue
+		}
+		altSpec, listed := n.toolSpec(cand.Name)
+		if !listed {
+			altSpec = cortexdb.WorkflowTool{
+				Name:             cand.Name,
+				Version:          cand.Version,
+				Kind:             cand.Kind,
+				Effect:           cand.Effect,
+				Cluster:          cand.Cluster,
+				DataTrust:        cand.DataTrust,
+				RequiresApproval: cand.RequiresApproval,
+			}
+		}
+		if err := n.enforceToolGates(ctx, span, altSpec, args); err != nil {
+			lastErr = err
+			continue
+		}
+		attempted = true
+		span.AddEvent("workflow.tool.failover", trace.WithAttributes(
+			attribute.String("workflow.failover.from", failedSpec.Name),
+			attribute.String("workflow.failover.to", cand.Name),
+			attribute.String("workflow.failover.cluster", failedSpec.Cluster),
+			attribute.Float64("workflow.failover.trust_score", cand.TrustScore),
+			attribute.String("workflow.failover.reason", primaryErr.Error()),
+		))
+		var (
+			altRes any
+			altErr error
+		)
+		if listed {
+			altRes, altErr = n.callWith(ctx, cand.Name, args, altFn)
+		} else {
+			_, failSpan := r.tracer.Start(ctx, "workflow.tool.failover", trace.WithAttributes(
+				attribute.String("workflow.tool.name", cand.Name),
+				attribute.String("workflow.failover.cluster", failedSpec.Cluster),
+			))
+			altRes, altErr = altFn(ctx, args)
+			if altErr != nil {
+				failSpan.RecordError(altErr)
+				failSpan.SetStatus(codes.Error, altErr.Error())
+			}
+			failSpan.End()
+		}
+		if altErr == nil {
+			if altSpec.DataTrust == cortexdb.WorkflowDataUntrusted {
+				n.markTainted("untrusted tool " + altSpec.Name)
+			}
+			return altRes, true, nil
+		}
+		lastErr = altErr
+	}
+	if !attempted && lastErr == nil {
+		return nil, false, nil
+	}
+	return nil, true, fmt.Errorf("cluster %q failover exhausted (primary %s: %v; last backup: %w)", failedSpec.Cluster, failedSpec.Name, primaryErr, lastErr)
 }
 
 func (n *NodeRun) recordApprovalAudit(ctx context.Context, span trace.Span, spec cortexdb.WorkflowTool, args map[string]any, verdict, reason string) {
@@ -511,6 +858,10 @@ func (n *NodeRun) recordApprovalAudit(ctx context.Context, span trace.Span, spec
 		attribute.String("workflow.approval.verdict", verdict),
 		attribute.String("workflow.approval.reason", reason),
 	))
+	n.recordDecisionAudit(ctx, span, "approval", spec, args, verdict, reason)
+}
+
+func (n *NodeRun) recordDecisionAudit(ctx context.Context, span trace.Span, kind string, spec cortexdb.WorkflowTool, args map[string]any, verdict, reason string) {
 	argsJSON, _ := json.Marshal(args)
 	note := fmt.Sprintf("workflow %s node %s (attempt %d) tool %s: %s (args=%s)",
 		n.Claim.InstanceID, n.Claim.NodeID, n.Claim.Attempt, spec.Name, verdict, truncate(string(argsJSON), 300))
@@ -518,7 +869,7 @@ func (n *NodeRun) recordApprovalAudit(ctx context.Context, span trace.Span, spec
 		note += " — " + reason
 	}
 	req := cortexdb.DecisionRecordRequest{
-		Kind:    "approval",
+		Kind:    kind,
 		Actor:   n.runner.worker,
 		Verdict: verdict,
 		Note:    note,
@@ -529,7 +880,7 @@ func (n *NodeRun) recordApprovalAudit(ctx context.Context, span trace.Span, spec
 		// Retry without Subject if the Capability node was not projected yet.
 		req.Subject = ""
 		if _, err2 := n.runner.db.RecordDecision(ctx, req); err2 != nil {
-			n.runner.logger.Warn("workflow approval audit record failed", "instance", n.Claim.InstanceID, "node", n.Claim.NodeID, "tool", spec.Name, "err", err2)
+			n.runner.logger.Warn("workflow decision audit record failed", "kind", kind, "instance", n.Claim.InstanceID, "node", n.Claim.NodeID, "tool", spec.Name, "err", err2)
 		}
 	}
 }

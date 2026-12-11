@@ -66,7 +66,8 @@ var ReadOnlyTools = map[string]bool{
 	"verify_claims": true, "check_against_sources": true,
 	"find_nodes": true, "search_paths": true, "graph_history": true,
 	"graph_schema": true, "graph_statistics": true, "graph_health": true,
-	"capability_discover": true, "dual_graph_template_list": true,
+	"capability_discover": true, "capability_plan_chain": true, "capability_suggest_composites": true,
+	"skill_discover": true, "dual_graph_template_list": true,
 	"workflow_list": true, "workflow_get": true, "workflow_definition_get": true,
 	"workflow_observations": true, "workflow_tools_list": true, "workflow_policies_list": true,
 }
