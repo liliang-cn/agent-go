@@ -976,14 +976,10 @@ func (p *OpenAILLMProvider) GenerateStructured(ctx context.Context, prompt strin
 		return p.generateStructuredFallback(ctx, prompt, schema, opts)
 	}
 
-	// Try to parse the JSON into the provided schema
-	var isValid bool
-	if err := json.Unmarshal([]byte(rawJSON), schema); err == nil {
-		isValid = true
-	}
+	data, isValid := decodeStructuredJSON(rawJSON, schema)
 
 	return &domain.StructuredResult{
-		Data:  schema,
+		Data:  data,
 		Raw:   rawJSON,
 		Valid: isValid,
 	}, nil
@@ -1028,16 +1024,30 @@ func (p *OpenAILLMProvider) generateStructuredFallback(ctx context.Context, prom
 	// Strip possible markdown code fences
 	rawJSON := extractJSON(rawText)
 
-	var isValid bool
-	if err := json.Unmarshal([]byte(rawJSON), schema); err == nil {
-		isValid = true
-	}
+	data, isValid := decodeStructuredJSON(rawJSON, schema)
 
 	return &domain.StructuredResult{
-		Data:  schema,
+		Data:  data,
 		Raw:   rawJSON,
 		Valid: isValid,
 	}, nil
+}
+
+// decodeStructuredJSON unmarshals a structured JSON reply. When schema is a
+// JSON Schema map (map[string]any) rather than a Go destination pointer (e.g.
+// &MyStruct{}), it parses into a fresh Go value without mutating the schema.
+func decodeStructuredJSON(rawJSON string, schema interface{}) (any, bool) {
+	if _, isSchemaMap := schema.(map[string]any); isSchemaMap {
+		var parsed any
+		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+			return nil, false
+		}
+		return parsed, true
+	}
+	if err := json.Unmarshal([]byte(rawJSON), schema); err != nil {
+		return schema, false
+	}
+	return schema, true
 }
 
 // structuredEscalations bounds how often a truncated structured reply is
