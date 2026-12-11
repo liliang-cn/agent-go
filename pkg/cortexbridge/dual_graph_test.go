@@ -184,7 +184,7 @@ func TestWorkflowRunnerAutoValidateAndDualGraphTemplate(t *testing.T) {
 			}
 			return map[string]any{
 				"root_cause": "bad deployment",
-				"claims":     []any{map[string]any{"subject": "checkout-service", "predicate": "DEPLOYED_TO", "object": "prod"}},
+				"claims":     []any{map[string]any{"subject": "checkout-service", "relation": "DEPLOYED_TO", "object": "prod"}},
 				"runbook_id": "rb-rollback",
 			}
 		},

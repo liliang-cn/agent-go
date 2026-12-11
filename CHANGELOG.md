@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.86.0] - 2026-12-11
 
 ### Added
 
@@ -9,14 +9,33 @@
   A reasoning node asks the model for its output schema, and under the
   replanning policy may return a patch to the nodes not yet started; a
   decision node is offered only its declared branches, as an enum; a
-  validation node returns a verdict; an execution node calls its one tool
-  between `StartWorkflowToolCall` and `EndWorkflowToolCall`, or through the
-  store for CortexDB's own graph_write tools. `WithWorkflowNode` replaces the
-  default for one node. Example: `examples/workflow-graph`.
+  validation node returns a verdict (or runs zero-LLM deterministic
+  vertical-graph checks when `AutoValidate` is enabled); an execution node
+  calls its one tool between `StartWorkflowToolCall` and
+  `EndWorkflowToolCall`, or through the store for CortexDB's own graph_write
+  tools. `WithWorkflowNode` replaces the default for one node. Example:
+  `examples/workflow-graph`.
+- `cortexbridge.WithWorkflowApproval` and `cortexbridge.ErrApprovalRequired`
+  gate execution of registered workflow tools declaring `RequiresApproval`
+  (fail-closed when unset), and `WorkflowRunner.InstallTemplate` installs
+  CortexDB's built-in Dual-Graph starter templates (`incident_triage`,
+  `verified_research`, `change_impact`) (#6).
 - `cortexbridge.ExecutionObserver` writes an agent's runs into CortexDB's
   execution graph as they happen: model turns as LLMCall steps, tool calls as
   ToolCall steps, sub-agents as SubAgent steps, joined in the order outputs
   were consumed.
+- Upgraded `github.com/liliang-cn/cortexdb/v2` to `v2.181.1` and classified
+  the Dual-Graph read-only tools (`capability_discover`,
+  `dual_graph_template_list`, `verify_claims`, `check_against_sources`,
+  `find_nodes`, `search_paths`, `graph_history`, and read-only `workflow_*`
+  tools) as `ReadOnly` and `ConcurrencySafe`.
+
+### Fixed
+
+- `OpenAILLMProvider.GenerateStructured` now decodes replies into a fresh Go
+  value when callers pass a JSON Schema `map[string]any` instead of a Go
+  struct pointer, preventing false `Valid=false` results on OpenAI-compatible
+  endpoints including Ollama (#6).
 
 ## [3.85.0] - 2026-11-27
 
