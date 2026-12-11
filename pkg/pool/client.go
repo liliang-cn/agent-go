@@ -156,11 +156,14 @@ func (c *Client) Generate(ctx context.Context, prompt string, opts *domain.Gener
 		opts = &domain.GenerationOptions{}
 	}
 
+	msgs := make([]map[string]string, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": opts.SystemPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
 	reqBody := map[string]interface{}{
-		"model": c.modelName,
-		"messages": []map[string]string{
-			{"role": "user", "content": prompt},
-		},
+		"model":    c.modelName,
+		"messages": msgs,
 	}
 
 	// Add the optional parameters.
@@ -205,11 +208,14 @@ func (c *Client) Stream(ctx context.Context, prompt string, opts *domain.Generat
 		opts = &domain.GenerationOptions{}
 	}
 
+	msgs := make([]map[string]string, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": opts.SystemPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
 	reqBody := map[string]interface{}{
-		"model": c.modelName,
-		"messages": []map[string]string{
-			{"role": "user", "content": prompt},
-		},
+		"model":    c.modelName,
+		"messages": msgs,
 		"stream": true,
 	}
 
@@ -753,11 +759,14 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema i
 		return c.generateStructuredFallback(ctx, prompt, schema, opts)
 	}
 
+	msgs := make([]map[string]string, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": opts.SystemPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
 	reqBody := map[string]interface{}{
-		"model": c.modelName,
-		"messages": []map[string]string{
-			{"role": "user", "content": prompt},
-		},
+		"model":    c.modelName,
+		"messages": msgs,
 		"response_format": map[string]interface{}{
 			"type": "json_schema",
 			"json_schema": map[string]interface{}{
@@ -806,11 +815,14 @@ func (c *Client) generateStructuredFallback(ctx context.Context, prompt string, 
 		prompt, string(schemaBytes),
 	)
 
+	msgs := make([]map[string]string, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": opts.SystemPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": augmented})
 	reqBody := map[string]interface{}{
-		"model": c.modelName,
-		"messages": []map[string]string{
-			{"role": "user", "content": augmented},
-		},
+		"model":    c.modelName,
+		"messages": msgs,
 	}
 	maxTokens, reasoning := 0, false
 	if opts != nil {

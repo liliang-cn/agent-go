@@ -637,9 +637,11 @@ func (p *OpenAILLMProvider) Generate(ctx context.Context, prompt string, opts *d
 		return "", fmt.Errorf("%w: empty prompt", domain.ErrInvalidInput)
 	}
 
-	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.UserMessage(prompt),
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		messages = append(messages, openai.SystemMessage(opts.SystemPrompt))
 	}
+	messages = append(messages, openai.UserMessage(prompt))
 
 	params := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(p.config.LLMModel),
@@ -676,9 +678,11 @@ func (p *OpenAILLMProvider) Stream(ctx context.Context, prompt string, opts *dom
 		return fmt.Errorf("%w: nil callback", domain.ErrInvalidInput)
 	}
 
-	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.UserMessage(prompt),
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		messages = append(messages, openai.SystemMessage(opts.SystemPrompt))
 	}
+	messages = append(messages, openai.UserMessage(prompt))
 
 	params := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(p.config.LLMModel),
@@ -928,9 +932,11 @@ func (p *OpenAILLMProvider) GenerateStructured(ctx context.Context, prompt strin
 		return p.generateStructuredFallback(ctx, prompt, schema, opts)
 	}
 
-	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.UserMessage(prompt),
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		messages = append(messages, openai.SystemMessage(opts.SystemPrompt))
 	}
+	messages = append(messages, openai.UserMessage(prompt))
 
 	// Use OpenAI's native structured output with ResponseFormat.
 	// Note: Strict mode is intentionally omitted — many OpenAI-compatible providers
@@ -982,6 +988,8 @@ func (p *OpenAILLMProvider) GenerateStructured(ctx context.Context, prompt strin
 		Data:  data,
 		Raw:   rawJSON,
 		Valid: isValid,
+		Usage: extractOpenAIUsage(resp.Usage),
+		Model: resp.Model,
 	}, nil
 }
 
@@ -995,9 +1003,11 @@ func (p *OpenAILLMProvider) generateStructuredFallback(ctx context.Context, prom
 		prompt, string(schemaBytes),
 	)
 
-	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.UserMessage(augmented),
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, 2)
+	if opts != nil && strings.TrimSpace(opts.SystemPrompt) != "" {
+		messages = append(messages, openai.SystemMessage(opts.SystemPrompt))
 	}
+	messages = append(messages, openai.UserMessage(augmented))
 
 	params := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(p.config.LLMModel),
@@ -1030,6 +1040,8 @@ func (p *OpenAILLMProvider) generateStructuredFallback(ctx context.Context, prom
 		Data:  data,
 		Raw:   rawJSON,
 		Valid: isValid,
+		Usage: extractOpenAIUsage(resp.Usage),
+		Model: resp.Model,
 	}, nil
 }
 
@@ -1048,6 +1060,27 @@ func decodeStructuredJSON(rawJSON string, schema interface{}) (any, bool) {
 		return schema, false
 	}
 	return schema, true
+}
+
+func extractOpenAIUsage(u openai.CompletionUsage) *domain.TokenUsage {
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 {
+		return nil
+	}
+	cached := int(u.PromptTokensDetails.CachedTokens)
+	if cached == 0 {
+		if raw, ok := u.JSON.ExtraFields["prompt_cache_hit_tokens"]; ok {
+			var n int
+			if err := json.Unmarshal([]byte(raw.Raw()), &n); err == nil && n > 0 {
+				cached = n
+			}
+		}
+	}
+	return &domain.TokenUsage{
+		PromptTokens:       int(u.PromptTokens),
+		CompletionTokens:   int(u.CompletionTokens),
+		CachedPromptTokens: cached,
+		ReasoningTokens:    int(u.CompletionTokensDetails.ReasoningTokens),
+	}
 }
 
 // structuredEscalations bounds how often a truncated structured reply is

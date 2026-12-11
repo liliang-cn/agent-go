@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.87.0] - 2026-12-11
+
+### Added
+
+- **Workflow Prompt Caching**: `cortexbridge.WithWorkflowSystemPrompt` prepends a shared, byte-stable system message (`domain.GenerationOptions.SystemPrompt`, wired in both `pkg/providers/openai.go` and `pkg/pool/client.go`) across workflow nodes, and `nodePrompt` now appends rework feedback *after* `Input:` so rework attempts preserve the entire KV/prompt-cache prefix.
+- **Structured Token & Cache Usage**: `domain.StructuredResult` now carries `Usage *domain.TokenUsage` (including DeepSeek `prompt_cache_hit_tokens` / `cached_tokens`) and `Model string`, flowing automatically into `WorkflowReportRequest.Tokens` and `WorkflowToolCallEnd.Tokens`.
+- **OpenTelemetry Tracing & Traceparent Propagation**: `cortexbridge.WithWorkflowTracer` emits hierarchical `workflow.run`, `workflow.node`, `workflow.llm`, and `workflow.tool` spans with `gen_ai.*` usage/cache attributes and propagates W3C `traceparent` into CortexDB via `observability.WithTraceparent`.
+- **Approval Gate Audit Ledger**: `WorkflowRunner` records every `RequiresApproval` decision (`approved` or `denied`) into CortexDB's immutable decision ledger (`db.RecordDecision`, `kind="approval"`, `subject="capability:<tool>"`) alongside an OTel `workflow.approval` span event.
+
 ## [3.86.1] - 2026-12-11
 
 ### Fixed

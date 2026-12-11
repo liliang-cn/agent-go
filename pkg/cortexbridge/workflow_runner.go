@@ -13,6 +13,11 @@ import (
 
 	"github.com/liliang-cn/agent-go/v3/pkg/domain"
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
+	cortexobs "github.com/liliang-cn/cortexdb/v2/pkg/observability"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // WorkflowRunner is the runtime half of an agent's harness, against
@@ -38,16 +43,18 @@ import (
 //	    cortexbridge.WithWorkflowWorkers(4))
 //	inst, err := runner.Start(ctx, cortexdb.WorkflowStartRequest{Workflow: "research", Input: in})
 type WorkflowRunner struct {
-	db       *cortexdb.DB
-	model    StructuredGenerator
-	tools    map[string]ToolFunc
-	nodes    map[string]NodeFunc
-	approve  ApprovalFunc
-	workers  int
-	worker   string
-	idle     time.Duration
-	logger   *slog.Logger
-	modelOpt *domain.GenerationOptions
+	db           *cortexdb.DB
+	model        StructuredGenerator
+	tools        map[string]ToolFunc
+	nodes        map[string]NodeFunc
+	approve      ApprovalFunc
+	systemPrompt string
+	tracer       trace.Tracer
+	workers      int
+	worker       string
+	idle         time.Duration
+	logger       *slog.Logger
+	modelOpt     *domain.GenerationOptions
 }
 
 // ApprovalFunc authorizes invoking a registered workflow tool whose capability
@@ -160,12 +167,33 @@ func WithWorkflowApproval(fn ApprovalFunc) WorkflowOption {
 	return func(r *WorkflowRunner) { r.approve = fn }
 }
 
+// WithWorkflowSystemPrompt sets a shared, byte-stable system prompt prepended
+// to every structured LLM call across nodes of the workflow so providers
+// (DeepSeek, OpenAI, Anthropic) can reuse KV/prompt cache across nodes.
+func WithWorkflowSystemPrompt(prompt string) WorkflowOption {
+	return func(r *WorkflowRunner) { r.systemPrompt = prompt }
+}
+
+// WithWorkflowTracer configures the OpenTelemetry TracerProvider used to emit
+// workflow.run, workflow.node, workflow.llm, and workflow.tool spans and to
+// propagate W3C traceparent into CortexDB calls (including recall_log).
+func WithWorkflowTracer(tp trace.TracerProvider) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if tp != nil {
+			r.tracer = tp.Tracer("agent-go/cortexbridge/workflow")
+		}
+	}
+}
+
 // NewWorkflowRunner makes a runner over a CortexDB handle.
 func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner {
 	r := &WorkflowRunner{db: db, tools: map[string]ToolFunc{}, nodes: map[string]NodeFunc{},
 		workers: 4, worker: "agent-go", idle: 200 * time.Millisecond, logger: slog.Default()}
 	for _, opt := range opts {
 		opt(r)
+	}
+	if r.tracer == nil {
+		r.tracer = otel.GetTracerProvider().Tracer("agent-go/cortexbridge/workflow")
 	}
 	return r
 }
@@ -192,6 +220,13 @@ func (r *WorkflowRunner) InstallTemplate(ctx context.Context, req cortexdb.DualG
 // Cancelling ctx stops the runner and leaves the instance as it is: the
 // leases it held lapse, and another runner picks their nodes up.
 func (r *WorkflowRunner) Run(ctx context.Context, instanceID string) (cortexdb.WorkflowInstance, error) {
+	ctx, runSpan := r.tracer.Start(ctx, "workflow.run", trace.WithAttributes(
+		attribute.String("workflow.instance_id", instanceID),
+		attribute.String("workflow.worker", r.worker),
+	))
+	defer runSpan.End()
+	ctx = propagateCortexTrace(ctx)
+
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
@@ -267,11 +302,19 @@ func (r *WorkflowRunner) Run(ctx context.Context, instanceID string) (cortexdb.W
 	err := fatal
 	mu.Unlock()
 	inst, getErr := r.db.GetWorkflowInstance(context.WithoutCancel(ctx), instanceID)
+	runSpan.SetAttributes(attribute.String("workflow.status", inst.Status))
 	if err != nil {
+		runSpan.RecordError(err)
+		runSpan.SetStatus(codes.Error, err.Error())
 		return inst, err
 	}
 	if getErr != nil {
+		runSpan.RecordError(getErr)
+		runSpan.SetStatus(codes.Error, getErr.Error())
 		return inst, getErr
+	}
+	if inst.Status == cortexdb.WorkflowInstanceFailed && inst.Error != "" {
+		runSpan.SetStatus(codes.Error, inst.Error)
 	}
 	_ = r.db.MirrorWorkflow(context.WithoutCancel(ctx), instanceID)
 	return inst, nil
@@ -281,6 +324,15 @@ func (r *WorkflowRunner) Run(ctx context.Context, instanceID string) (cortexdb.W
 // store is returned: a node that fails is reported as failed, and the policy
 // decides what that means.
 func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) error {
+	ctx, span := r.tracer.Start(ctx, "workflow.node", trace.WithAttributes(
+		attribute.String("workflow.instance_id", c.InstanceID),
+		attribute.String("workflow.node_id", c.NodeID),
+		attribute.String("workflow.node_kind", c.Kind),
+		attribute.Int("workflow.attempt", c.Attempt),
+	))
+	defer span.End()
+	ctx = propagateCortexTrace(ctx)
+
 	run := &NodeRun{Claim: c, runner: r}
 	fn := r.nodes[c.NodeID]
 	if fn == nil {
@@ -290,12 +342,38 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 	if ctx.Err() != nil {
 		// Stopped: leave the lease to lapse rather than report a failure
 		// that was ours, not the node's.
+		span.RecordError(ctx.Err())
+		span.SetStatus(codes.Error, ctx.Err().Error())
 		return ctx.Err()
 	}
+	promptTok, compTok, cachedTok, modelName := run.usageSummary()
+	tokens := res.Tokens
+	if tokens == 0 {
+		tokens = int64(promptTok + compTok)
+	}
+	if promptTok > 0 || compTok > 0 {
+		span.SetAttributes(
+			attribute.Int("gen_ai.usage.input_tokens", promptTok),
+			attribute.Int("gen_ai.usage.output_tokens", compTok),
+			attribute.Int("gen_ai.usage.cached_input_tokens", cachedTok),
+		)
+	}
+	if modelName != "" {
+		span.SetAttributes(attribute.String("gen_ai.response.model", modelName))
+	}
+	if res.Branch != "" {
+		span.SetAttributes(attribute.String("workflow.branch", res.Branch))
+	}
+	if res.Passed != nil {
+		span.SetAttributes(attribute.Bool("workflow.passed", *res.Passed))
+	}
+
 	report := cortexdb.WorkflowReportRequest{InstanceID: c.InstanceID, NodeID: c.NodeID, Lease: c.Lease,
 		Output: res.Output, Branch: res.Branch, Passed: res.Passed, Reason: res.Reason, Patch: res.Patch,
-		Tokens: res.Tokens, CostUSD: res.CostUSD, Confidence: res.Confidence}
+		Tokens: tokens, CostUSD: res.CostUSD, Confidence: res.Confidence}
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		report = cortexdb.WorkflowReportRequest{InstanceID: c.InstanceID, NodeID: c.NodeID, Lease: c.Lease,
 			Status: cortexdb.WorkflowFailed, Error: err.Error(), Tokens: report.Tokens, CostUSD: report.CostUSD}
 	}
@@ -329,32 +407,131 @@ func (r *WorkflowRunner) defaultNode(kind string) NodeFunc {
 type NodeRun struct {
 	Claim  cortexdb.WorkflowClaim
 	runner *WorkflowRunner
+
+	mu               sync.Mutex
+	promptTokens     int
+	completionTokens int
+	cachedTokens     int
+	lastCallTokens   int64
+	model            string
+}
+
+func (n *NodeRun) recordUsage(u *domain.TokenUsage, model string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if model != "" {
+		n.model = model
+	}
+	if u != nil {
+		n.promptTokens += u.PromptTokens
+		n.completionTokens += u.CompletionTokens
+		n.cachedTokens += u.CachedPromptTokens
+		n.lastCallTokens = int64(u.PromptTokens + u.CompletionTokens)
+	} else {
+		n.lastCallTokens = 0
+	}
+}
+
+func (n *NodeRun) consumeLastCallTokens() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.lastCallTokens
+	n.lastCallTokens = 0
+	return t
+}
+
+func (n *NodeRun) usageSummary() (prompt, completion, cached int, model string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.promptTokens, n.completionTokens, n.cachedTokens, n.model
 }
 
 // Call calls a registered tool the node names. The store checks the
 // arguments before the call and the result after it, and records both; a
 // graph_write tool CortexDB holds is run by the store itself. Tools declaring
-// RequiresApproval must pass the runner's ApprovalFunc first.
+// RequiresApproval must pass the runner's ApprovalFunc first; every approval
+// decision (approved or denied) is recorded in CortexDB's decision ledger.
 func (n *NodeRun) Call(ctx context.Context, tool string, args map[string]any) (any, error) {
 	r := n.runner
-	start := cortexdb.WorkflowToolCallStart{InstanceID: n.Claim.InstanceID, NodeID: n.Claim.NodeID, Lease: n.Claim.Lease, Tool: tool, Args: args}
 	name, _, _ := strings.Cut(tool, "@")
-	if spec, ok := n.toolSpec(name); ok && spec.RequiresApproval {
+	spec, hasSpec := n.toolSpec(name)
+	ctx, span := r.tracer.Start(ctx, "workflow.tool", trace.WithAttributes(
+		attribute.String("workflow.instance_id", n.Claim.InstanceID),
+		attribute.String("workflow.node_id", n.Claim.NodeID),
+		attribute.String("workflow.tool.name", name),
+		attribute.Bool("workflow.tool.requires_approval", hasSpec && spec.RequiresApproval),
+	))
+	defer span.End()
+	ctx = propagateCortexTrace(ctx)
+
+	start := cortexdb.WorkflowToolCallStart{InstanceID: n.Claim.InstanceID, NodeID: n.Claim.NodeID, Lease: n.Claim.Lease, Tool: tool, Args: args}
+	if hasSpec && spec.RequiresApproval {
 		if r.approve == nil {
-			return nil, fmt.Errorf("%w: %s (pass WithWorkflowApproval)", ErrApprovalRequired, spec.Name)
+			err := fmt.Errorf("%w: %s (pass WithWorkflowApproval)", ErrApprovalRequired, spec.Name)
+			n.recordApprovalAudit(ctx, span, spec, args, "denied", err.Error())
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
 		}
 		if err := r.approve(ctx, n.Claim, spec, args); err != nil {
-			return nil, fmt.Errorf("approval denied for %s: %w", spec.Name, err)
+			deniedErr := fmt.Errorf("approval denied for %s: %w", spec.Name, err)
+			n.recordApprovalAudit(ctx, span, spec, args, "denied", err.Error())
+			span.RecordError(deniedErr)
+			span.SetStatus(codes.Error, deniedErr.Error())
+			return nil, deniedErr
 		}
+		n.recordApprovalAudit(ctx, span, spec, args, "approved", "")
 	}
 	if _, ok := r.tools[name]; !ok && n.toolKind(name) == cortexdb.WorkflowToolGraphWrite {
-		return r.db.InvokeWorkflowTool(ctx, start)
+		res, err := r.db.InvokeWorkflowTool(ctx, start)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		return res, err
 	}
 	fn, ok := r.tools[name]
 	if !ok {
-		return nil, fmt.Errorf("no implementation of tool %s: pass WithWorkflowTool(%q, …)", name, name)
+		err := fmt.Errorf("no implementation of tool %s: pass WithWorkflowTool(%q, …)", name, name)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
 	}
-	return n.callWith(ctx, tool, args, fn)
+	res, err := n.callWith(ctx, tool, args, fn)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return res, err
+}
+
+func (n *NodeRun) recordApprovalAudit(ctx context.Context, span trace.Span, spec cortexdb.WorkflowTool, args map[string]any, verdict, reason string) {
+	span.AddEvent("workflow.approval", trace.WithAttributes(
+		attribute.String("workflow.tool.name", spec.Name),
+		attribute.String("workflow.approval.verdict", verdict),
+		attribute.String("workflow.approval.reason", reason),
+	))
+	argsJSON, _ := json.Marshal(args)
+	note := fmt.Sprintf("workflow %s node %s (attempt %d) tool %s: %s (args=%s)",
+		n.Claim.InstanceID, n.Claim.NodeID, n.Claim.Attempt, spec.Name, verdict, truncate(string(argsJSON), 300))
+	if reason != "" {
+		note += " — " + reason
+	}
+	req := cortexdb.DecisionRecordRequest{
+		Kind:    "approval",
+		Actor:   n.runner.worker,
+		Verdict: verdict,
+		Note:    note,
+		Subject: cortexdb.CapabilityIDPrefix + spec.Name,
+		Source:  "workflow:" + n.Claim.InstanceID,
+	}
+	if _, err := n.runner.db.RecordDecision(ctx, req); err != nil {
+		// Retry without Subject if the Capability node was not projected yet.
+		req.Subject = ""
+		if _, err2 := n.runner.db.RecordDecision(ctx, req); err2 != nil {
+			n.runner.logger.Warn("workflow approval audit record failed", "instance", n.Claim.InstanceID, "node", n.Claim.NodeID, "tool", spec.Name, "err", err2)
+		}
+	}
 }
 
 func (n *NodeRun) toolSpec(name string) (cortexdb.WorkflowTool, bool) {
@@ -382,12 +559,37 @@ func (n *NodeRun) Ask(ctx context.Context, prompt string, schema map[string]any)
 		return nil, fmt.Errorf("node %s (%s) needs a model: pass WithWorkflowModel", n.Claim.NodeID, n.Claim.Kind)
 	}
 	ask := func(ctx context.Context, _ map[string]any) (any, error) {
-		res, err := r.model.GenerateStructured(ctx, prompt, schema, r.modelOpt)
+		ctx, span := r.tracer.Start(ctx, "workflow.llm", trace.WithAttributes(
+			attribute.String("workflow.instance_id", n.Claim.InstanceID),
+			attribute.String("workflow.node_id", n.Claim.NodeID),
+			attribute.String("workflow.node_kind", n.Claim.Kind),
+			attribute.Int("workflow.attempt", n.Claim.Attempt),
+		))
+		defer span.End()
+
+		opts := r.effectiveModelOptions()
+		res, err := r.model.GenerateStructured(ctx, prompt, schema, opts)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return nil, err
 		}
+		n.recordUsage(res.Usage, res.Model)
+		if res.Model != "" {
+			span.SetAttributes(attribute.String("gen_ai.response.model", res.Model))
+		}
+		if res.Usage != nil {
+			span.SetAttributes(
+				attribute.Int("gen_ai.usage.input_tokens", res.Usage.PromptTokens),
+				attribute.Int("gen_ai.usage.output_tokens", res.Usage.CompletionTokens),
+				attribute.Int("gen_ai.usage.cached_input_tokens", res.Usage.CachedPromptTokens),
+			)
+		}
 		if !res.Valid {
-			return nil, fmt.Errorf("the model's answer does not meet the schema: %s", truncate(res.Raw, 300))
+			err := fmt.Errorf("the model's answer does not meet the schema: %s", truncate(res.Raw, 300))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
 		}
 		return structuredObject(res)
 	}
@@ -431,7 +633,7 @@ func (n *NodeRun) callWith(ctx context.Context, tool string, args map[string]any
 	began := time.Now()
 	result, callErr := fn(ctx, args)
 	end := cortexdb.WorkflowToolCallEnd{InstanceID: n.Claim.InstanceID, NodeID: n.Claim.NodeID, Lease: n.Claim.Lease, CallID: call.CallID,
-		Result: result, DurationMS: max(time.Since(began).Milliseconds(), 1)}
+		Result: result, DurationMS: max(time.Since(began).Milliseconds(), 1), Tokens: n.consumeLastCallTokens()}
 	if callErr != nil {
 		end.Result, end.Error = nil, callErr.Error()
 	}
@@ -565,8 +767,39 @@ func (r *WorkflowRunner) execute(ctx context.Context, n *NodeRun) (NodeResult, e
 
 // --- Helpers ------------------------------------------------------------------
 
+func (r *WorkflowRunner) effectiveModelOptions() *domain.GenerationOptions {
+	if r.systemPrompt == "" {
+		return r.modelOpt
+	}
+	var opts domain.GenerationOptions
+	if r.modelOpt != nil {
+		opts = *r.modelOpt
+	}
+	if opts.SystemPrompt == "" {
+		opts.SystemPrompt = r.systemPrompt
+	}
+	return &opts
+}
+
+func propagateCortexTrace(ctx context.Context) context.Context {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return ctx
+	}
+	flags := "00"
+	if sc.IsSampled() {
+		flags = "01"
+	}
+	tp := fmt.Sprintf("00-%s-%s-%s", sc.TraceID().String(), sc.SpanID().String(), flags)
+	return cortexobs.WithTraceparent(ctx, tp, sc.TraceState().String())
+}
+
 // nodePrompt is what a node is asked: what it is, what it has, what it must
 // give back, and, after a failed validation, why the work came back.
+//
+// Rework feedback is appended AFTER Input so that on a rework attempt the
+// entire header + task + Input JSON prefix stays byte-for-byte identical to
+// attempt 1, preserving KV/prompt cache hits across rework loops.
 func nodePrompt(c cortexdb.WorkflowClaim, task string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are node %q of a workflow", c.NodeID)
@@ -580,12 +813,12 @@ func nodePrompt(c cortexdb.WorkflowClaim, task string) string {
 	if c.Replan {
 		b.WriteString("You may also return a patch to the nodes that have not started: add new ones, replace or cancel pending ones. Return no patch if the plan holds.\n")
 	}
-	if len(c.Rework) > 0 {
-		fb, _ := json.Marshal(c.Rework)
-		fmt.Fprintf(&b, "Your earlier output did not pass validation: %s\nFix what it says.\n", fb)
-	}
 	in, _ := json.MarshalIndent(c.Input, "", "  ")
 	fmt.Fprintf(&b, "\nInput:\n%s\n", in)
+	if len(c.Rework) > 0 {
+		fb, _ := json.Marshal(c.Rework)
+		fmt.Fprintf(&b, "\nYour earlier output did not pass validation: %s\nFix what it says.\n", fb)
+	}
 	return b.String()
 }
 

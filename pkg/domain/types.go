@@ -218,6 +218,12 @@ type GenerationOptions struct {
 	// fall back to plain text via applyRetryFallbacks. Nil = leave it to
 	// the provider default.
 	ResponseFormat *ResponseFormat
+
+	// SystemPrompt, when set on a single-prompt call such as
+	// GenerateStructured, is sent as a leading system message before the user
+	// prompt so multiple calls (e.g. nodes in a workflow graph) share a
+	// byte-stable KV/prompt-cache prefix.
+	SystemPrompt string
 }
 
 // PromptCacheMode selects whether the client marks cache breakpoints in the
@@ -436,9 +442,11 @@ type ServerToolUse struct {
 
 // StructuredResult represents the result of structured generation
 type StructuredResult struct {
-	Data  interface{} `json:"data"`  // Parsed structured data
-	Raw   string      `json:"raw"`   // Raw JSON string
-	Valid bool        `json:"valid"` // Whether the response passed schema validation
+	Data  interface{} `json:"data"`            // Parsed structured data
+	Raw   string      `json:"raw"`             // Raw JSON string
+	Valid bool        `json:"valid"`           // Whether the response passed schema validation
+	Usage *TokenUsage `json:"usage,omitempty"` // Token and prompt-cache usage reported by the provider
+	Model string      `json:"model,omitempty"` // Model identifier that answered the call
 }
 
 // ToolCallCallback is called during streaming when tool calls are detected

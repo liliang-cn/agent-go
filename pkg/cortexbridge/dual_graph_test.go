@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liliang-cn/agent-go/v3/pkg/domain"
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 	"github.com/liliang-cn/cortexdb/v2/pkg/graph"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestRegisterDualGraphToolsMetadata(t *testing.T) {
@@ -280,5 +283,173 @@ func TestStripOptionalNullsPreservesRequiredAndDropsStrictModeNulls(t *testing.T
 	}
 	if _, ok := got["note"]; !ok {
 		t.Fatalf("expected nullable note to be preserved, got %+v", got)
+	}
+}
+
+func TestNodePromptKeepsInputPrefixStableAcrossRework(t *testing.T) {
+	base := cortexdb.WorkflowClaim{
+		NodeID: "diagnose",
+		Name:   "diagnose failure",
+		Input:  map[string]any{"context_doc": "stable large prefix", "service": "checkout"},
+	}
+	p1 := nodePrompt(base, "Analyze carefully.")
+	reworked := base
+	reworked.Rework = map[string]any{"reason": "claim contradicted"}
+	p2 := nodePrompt(reworked, "Analyze carefully.")
+
+	if !strings.HasPrefix(p2, p1) {
+		t.Fatalf("expected rework prompt to keep attempt-1 prompt as an exact prefix for KV cache reuse\np1:\n%s\np2:\n%s", p1, p2)
+	}
+	if !strings.Contains(p2, "claim contradicted") {
+		t.Fatalf("expected rework reason appended at end of prompt")
+	}
+}
+
+type usageAwareModel struct {
+	gotSystem []string
+	inner     *schemaModel
+}
+
+func (m *usageAwareModel) GenerateStructured(ctx context.Context, prompt string, schema interface{}, opts *domain.GenerationOptions) (*domain.StructuredResult, error) {
+	if opts != nil {
+		m.gotSystem = append(m.gotSystem, opts.SystemPrompt)
+	}
+	res, err := m.inner.GenerateStructured(ctx, prompt, schema, opts)
+	if err != nil {
+		return nil, err
+	}
+	res.Model = "deepseek-flash"
+	res.Usage = &domain.TokenUsage{
+		PromptTokens:       1000,
+		CompletionTokens:   120,
+		CachedPromptTokens: 896,
+	}
+	return res, nil
+}
+
+func TestWorkflowRunnerTraceUsageSystemPromptAndApprovalAudit(t *testing.T) {
+	ctx := context.Background()
+	db := openWorkflowDB(t)
+
+	if _, err := db.RegisterWorkflowTool(ctx, cortexdb.WorkflowTool{
+		Name:             "restart_service",
+		Kind:             cortexdb.WorkflowToolAPI,
+		Effect:           cortexdb.WorkflowEffectExternal,
+		OperatesOn:       []string{"Service"},
+		RequiresApproval: true,
+		InputSchema:      objSchema(map[string]any{"service": strType()}, "service"),
+	}); err != nil {
+		t.Fatalf("register tool: %v", err)
+	}
+	if _, err := db.SaveWorkflowDefinition(ctx, cortexdb.WorkflowDefinition{
+		ID:          "traced-audited-wf",
+		InputSchema: objSchema(map[string]any{"service": strType()}, "service"),
+		Nodes: []cortexdb.WorkflowNode{
+			{
+				ID:           "analyze",
+				Kind:         cortexdb.WorkflowReasoning,
+				Bind:         map[string]string{"service": "input.service"},
+				OutputSchema: objSchema(map[string]any{"target": strType()}, "target"),
+			},
+			{
+				ID:    "act",
+				Kind:  cortexdb.WorkflowExecution,
+				After: []string{"analyze"},
+				Tools: []string{"restart_service"},
+				Bind:  map[string]string{"service": "analyze.output.target"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save workflow: %v", err)
+	}
+
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { _ = tp.Shutdown(ctx) }()
+
+	model := &usageAwareModel{
+		inner: &schemaModel{
+			answer: func(string, map[string]any) map[string]any {
+				return map[string]any{"target": "checkout"}
+			},
+		},
+	}
+
+	runner := NewWorkflowRunner(db,
+		WithWorkflowModel(model),
+		WithWorkflowSystemPrompt("Shared workflow domain rules."),
+		WithWorkflowTracer(tp),
+		WithWorkflowIdle(10*time.Millisecond),
+		WithWorkflowApproval(func(_ context.Context, _ cortexdb.WorkflowClaim, _ cortexdb.WorkflowTool, _ map[string]any) error {
+			return nil
+		}),
+		WithWorkflowTool("restart_service", func(_ context.Context, args map[string]any) (any, error) {
+			return map[string]any{"restarted": args["service"]}, nil
+		}),
+	)
+
+	inst, err := runner.Start(ctx, cortexdb.WorkflowStartRequest{
+		Workflow: "traced-audited-wf",
+		Input:    map[string]any{"service": "checkout"},
+	})
+	if err != nil || inst.Status != cortexdb.WorkflowInstanceCompleted {
+		t.Fatalf("run: status=%s err=%v instErr=%s", inst.Status, err, inst.Error)
+	}
+
+	// 1. System prompt forwarded to model.
+	if len(model.gotSystem) != 1 || model.gotSystem[0] != "Shared workflow domain rules." {
+		t.Fatalf("expected shared system prompt, got %+v", model.gotSystem)
+	}
+
+	// 2. OTel spans emitted with token/cache attributes under one shared TraceID.
+	spans := recorder.Ended()
+	seenSpans := map[string]bool{}
+	var traceID string
+	var sawCachedAttr bool
+	for _, s := range spans {
+		seenSpans[s.Name()] = true
+		tid := s.SpanContext().TraceID().String()
+		if traceID == "" {
+			traceID = tid
+		} else if tid != traceID {
+			t.Errorf("span %s had trace_id %s, want shared %s", s.Name(), tid, traceID)
+		}
+		for _, a := range s.Attributes() {
+			if string(a.Key) == "gen_ai.usage.cached_input_tokens" && a.Value.AsInt64() == 896 {
+				sawCachedAttr = true
+			}
+		}
+	}
+	for _, want := range []string{"workflow.run", "workflow.node", "workflow.llm", "workflow.tool"} {
+		if !seenSpans[want] {
+			t.Errorf("missing expected OTel span %q (got %+v)", want, seenSpans)
+		}
+	}
+	if !sawCachedAttr {
+		t.Errorf("expected gen_ai.usage.cached_input_tokens=896 on workflow spans")
+	}
+
+	// 3. Real token count persisted into CortexDB workflow observations.
+	obs, err := db.ListWorkflowObservations(ctx, cortexdb.WorkflowObservationsRequest{
+		InstanceID: inst.ID,
+		NodeID:     "analyze",
+		Kind:       cortexdb.WorkflowObsNodeReported,
+	})
+	if err != nil || len(obs.Observations) != 1 {
+		t.Fatalf("observations: %v (%+v)", err, obs)
+	}
+	if tok, _ := obs.Observations[0].Data["tokens"].(float64); tok != 1120 {
+		t.Fatalf("expected tokens=1120 recorded on analyze report, got %+v", obs.Observations[0].Data)
+	}
+
+	// 4. Approval decision persisted into CortexDB's immutable decision ledger.
+	decs, err := db.Precedents(ctx, cortexdb.PrecedentsQuery{
+		Kind: "approval",
+	})
+	if err != nil {
+		t.Fatalf("Precedents: %v", err)
+	}
+	if len(decs) == 0 || decs[0].Verdict != "approved" {
+		t.Fatalf("expected persisted approval decision, got %+v", decs)
 	}
 }
