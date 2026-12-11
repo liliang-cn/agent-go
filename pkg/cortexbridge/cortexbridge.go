@@ -61,6 +61,14 @@ var ReadOnlyTools = map[string]bool{
 	// sets, list available actions.
 	"ontology_get": true, "ontology_list": true, "ontology_diff": true,
 	"ontology_action_list": true, "object_set_resolve": true,
+	// dual-graph read side: verification, bounded graph discovery, capability
+	// projection, starter templates, and workflow inspection.
+	"verify_claims": true, "check_against_sources": true,
+	"find_nodes": true, "search_paths": true, "graph_history": true,
+	"graph_schema": true, "graph_statistics": true, "graph_health": true,
+	"capability_discover": true, "dual_graph_template_list": true,
+	"workflow_list": true, "workflow_get": true, "workflow_definition_get": true,
+	"workflow_observations": true, "workflow_tools_list": true, "workflow_policies_list": true,
 }
 
 // DestructiveTools lists the delete-style / data-writing CortexDB tools. They
@@ -291,7 +299,7 @@ func register(svc toolSink, tb Toolbox, opts ...Option) ([]string, error) {
 		meta := agent.ToolMetadata{
 			ReadOnly:          ro,
 			ConcurrencySafe:   ro,
-			Destructive:       DestructiveTools[name],
+			Destructive:       DestructiveTools[name] || def.Destructive,
 			InterruptBehavior: agent.InterruptBehaviorCancel,
 		}
 		fill := declaredDefaults(def.InputSchema, cfg.argDefaults)

@@ -956,3 +956,33 @@ func BenchmarkOpenAIProvider_Creation(b *testing.B) {
 		}
 	})
 }
+
+func TestDecodeStructuredJSONMapAndStruct(t *testing.T) {
+	// JSON Schema map must decode into a fresh map without mutating the schema.
+	schema := map[string]any{
+		"type":       "object",
+		"required":   []any{"summary"},
+		"properties": map[string]any{"summary": map[string]any{"type": "string"}},
+	}
+	data, valid := decodeStructuredJSON(`{"summary":"db latency"}`, schema)
+	assert.True(t, valid)
+	m, ok := data.(map[string]any)
+	assert.True(t, ok)
+	assert.Equal(t, "db latency", m["summary"])
+	assert.Equal(t, "object", schema["type"])
+	assert.Nil(t, schema["summary"])
+
+	// Invalid JSON against a JSON Schema map returns valid=false.
+	_, invalid := decodeStructuredJSON(`{"summary":`, schema)
+	assert.False(t, invalid)
+
+	// Pointer to Go struct still unmarshals into the struct directly.
+	type reply struct {
+		Summary string `json:"summary"`
+	}
+	dst := &reply{}
+	data2, valid2 := decodeStructuredJSON(`{"summary":"ok"}`, dst)
+	assert.True(t, valid2)
+	assert.Equal(t, "ok", dst.Summary)
+	assert.Equal(t, dst, data2)
+}
