@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.86.1] - 2026-12-11
+
+### Fixed
+
+- `cortexbridge.WorkflowRunner` now strips `null` values for optional non-nullable properties returned under `StrictJSONSchema` (e.g. DeepSeek/OpenAI strict structured output returning `"runbook_id": null` for omitted optional fields) before submitting outputs to CortexDB's JSON Schema validator.
+
 ## [3.86.0] - 2026-12-11
 
 ### Added

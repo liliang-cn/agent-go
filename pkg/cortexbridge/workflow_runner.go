@@ -468,10 +468,11 @@ func (r *WorkflowRunner) reason(ctx context.Context, n *NodeRun) (NodeResult, er
 		return NodeResult{}, err
 	}
 	if !c.Replan {
-		return NodeResult{Output: answer}, nil
+		return NodeResult{Output: stripOptionalNulls(c.OutputSchema, answer)}, nil
 	}
 	res := NodeResult{}
-	res.Output, _ = answer["output"].(map[string]any)
+	out, _ := answer["output"].(map[string]any)
+	res.Output = stripOptionalNulls(c.OutputSchema, out)
 	if raw, ok := answer["patch"]; ok && raw != nil {
 		var patch cortexdb.WorkflowPatch
 		if err := remarshal(raw, &patch); err != nil {
@@ -656,4 +657,63 @@ func truncate(s string, n int) string {
 		return string(r[:n]) + "…"
 	}
 	return s
+}
+
+// stripOptionalNulls removes nil entries for optional fields whose schema does
+// not allow null. StrictJSONSchema rewrites optional properties to nullable +
+// required for OpenAI/DeepSeek structured outputs, so models return null for
+// omitted optional fields; dropping those nulls keeps outputs compliant with
+// the original JSON Schema stored in CortexDB.
+func stripOptionalNulls(schema, obj map[string]any) map[string]any {
+	if len(schema) == 0 || len(obj) == 0 {
+		return obj
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if len(props) == 0 {
+		return obj
+	}
+	req := map[string]bool{}
+	switch list := schema["required"].(type) {
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				req[s] = true
+			}
+		}
+	case []string:
+		for _, s := range list {
+			req[s] = true
+		}
+	}
+	out := make(map[string]any, len(obj))
+	for k, v := range obj {
+		propSchema, _ := props[k].(map[string]any)
+		if v == nil && !req[k] && !schemaAllowsNull(propSchema) {
+			continue
+		}
+		if childObj, ok := v.(map[string]any); ok && len(propSchema) > 0 {
+			v = stripOptionalNulls(propSchema, childObj)
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func schemaAllowsNull(prop map[string]any) bool {
+	if len(prop) == 0 {
+		return false
+	}
+	switch t := prop["type"].(type) {
+	case string:
+		return t == "null"
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok && s == "null" {
+				return true
+			}
+		}
+	case []string:
+		return slices.Contains(t, "null")
+	}
+	return false
 }

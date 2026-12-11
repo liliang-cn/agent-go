@@ -256,3 +256,29 @@ func TestWorkflowRunnerAutoValidateAndDualGraphTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestStripOptionalNullsPreservesRequiredAndDropsStrictModeNulls(t *testing.T) {
+	schema := map[string]any{
+		"type":     "object",
+		"required": []any{"root_cause"},
+		"properties": map[string]any{
+			"root_cause": map[string]any{"type": "string"},
+			"runbook_id": map[string]any{"type": "string"},
+			"note":       map[string]any{"type": []any{"string", "null"}},
+		},
+	}
+	got := stripOptionalNulls(schema, map[string]any{
+		"root_cause": nil, // required -> must remain so schema validation still catches it
+		"runbook_id": nil, // optional non-nullable -> dropped
+		"note":       nil, // explicitly nullable -> preserved
+	})
+	if _, ok := got["runbook_id"]; ok {
+		t.Fatalf("expected optional non-nullable null runbook_id to be stripped, got %+v", got)
+	}
+	if _, ok := got["root_cause"]; !ok {
+		t.Fatalf("expected required root_cause to be preserved, got %+v", got)
+	}
+	if _, ok := got["note"]; !ok {
+		t.Fatalf("expected nullable note to be preserved, got %+v", got)
+	}
+}
