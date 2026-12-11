@@ -256,6 +256,18 @@ func toOpenAIMessages(messages []domain.Message) ([]openai.ChatCompletionMessage
 					}
 				}
 			}
+			if msg.ReasoningContent != "" {
+				raw, err := json.Marshal(assistantMsg)
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal assistant message for reasoning_content: %w", err)
+				}
+				var obj map[string]any
+				if err := json.Unmarshal(raw, &obj); err != nil {
+					return nil, fmt.Errorf("failed to decode assistant message for reasoning_content: %w", err)
+				}
+				obj["reasoning_content"] = msg.ReasoningContent
+				assistantMsg = param.Override[openai.ChatCompletionAssistantMessageParam](obj)
+			}
 			openAIMessages[i] = openai.ChatCompletionMessageParamUnion{OfAssistant: &assistantMsg}
 		default:
 			return nil, fmt.Errorf("unknown message role: %s", msg.Role)

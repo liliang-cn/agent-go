@@ -70,6 +70,9 @@ var ReadOnlyTools = map[string]bool{
 	"skill_discover": true, "dual_graph_template_list": true,
 	"workflow_list": true, "workflow_get": true, "workflow_definition_get": true,
 	"workflow_observations": true, "workflow_tools_list": true, "workflow_policies_list": true,
+	"execution_cost_stats": true,
+	"eval_list": true, "experience_recall": true, "evolution_metrics": true,
+	"execution_audit": true,
 }
 
 // DestructiveTools lists the delete-style / data-writing CortexDB tools. They

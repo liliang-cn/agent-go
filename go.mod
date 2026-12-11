@@ -15,7 +15,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/liliang-cn/agentexec v0.6.0
-	github.com/liliang-cn/cortexdb/v2 v2.182.0
+	github.com/liliang-cn/cortexdb/v2 v2.183.0
 	github.com/liliang-cn/mcp-swagger-server v1.3.0
 	github.com/liliang-cn/skills-go v1.9.0
 	github.com/mark3labs/mcp-go v1.0.0

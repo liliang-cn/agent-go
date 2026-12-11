@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/liliang-cn/agent-go/v3/pkg/domain"
+	"github.com/liliang-cn/agent-go/v3/pkg/pool"
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 	cortexobs "github.com/liliang-cn/cortexdb/v2/pkg/observability"
 	"go.opentelemetry.io/otel"
@@ -45,6 +46,10 @@ import (
 type WorkflowRunner struct {
 	db              *cortexdb.DB
 	model           StructuredGenerator
+	nodeModels      map[string]StructuredGenerator
+	kindModels      map[string]StructuredGenerator
+	namedModels     map[string]StructuredGenerator
+	pricing         *pool.PricingTable
 	tools           map[string]ToolFunc
 	nodes           map[string]NodeFunc
 	approve         ApprovalFunc
@@ -57,8 +62,12 @@ type WorkflowRunner struct {
 	modelOpt        *domain.GenerationOptions
 	clusterFailover bool
 	clusterMinTrust float64
+	reflectRetry    bool
 	taintPolicy     TaintPolicy
 	untrustedInputs map[string]bool
+	accessRole      string
+	retentionPolicy string
+	sharedBus       *SharedFindingBus
 
 	taintMu      sync.RWMutex
 	taintedNodes map[string]map[string]string // instanceID -> nodeID -> reason
@@ -128,6 +137,44 @@ type WorkflowOption func(*WorkflowRunner)
 // ask.
 func WithWorkflowModel(m StructuredGenerator) WorkflowOption {
 	return func(r *WorkflowRunner) { r.model = m }
+}
+
+// WithWorkflowNodeModel pins a specific workflow node ID to a dedicated model
+// generator, overriding the default model and kind-level routing.
+func WithWorkflowNodeModel(nodeID string, m StructuredGenerator) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if nodeID = strings.TrimSpace(nodeID); nodeID != "" && m != nil {
+			r.nodeModels[nodeID] = m
+		}
+	}
+}
+
+// WithWorkflowKindModel assigns a model generator to all nodes of a given kind
+// (reasoning, decision, validation).
+func WithWorkflowKindModel(kind string, m StructuredGenerator) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if kind = strings.TrimSpace(kind); kind != "" && m != nil {
+			r.kindModels[kind] = m
+		}
+	}
+}
+
+// WithWorkflowNamedModel registers a model generator under a model name or
+// logical tier (e.g. "fast", "mid", "strong", "deepseek-flash") used when
+// resolving WorkflowNode.Model, WorkflowNode.ModelTier, and WorkflowNode.Cascade.
+func WithWorkflowNamedModel(nameOrTier string, m StructuredGenerator) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		if nameOrTier = strings.TrimSpace(nameOrTier); nameOrTier != "" && m != nil {
+			r.namedModels[nameOrTier] = m
+		}
+	}
+}
+
+// WithWorkflowPricing configures the USD pricing table used to automatically
+// calculate CostUSD from token usage on every model call (defaults to
+// pool.DefaultPricingTable()).
+func WithWorkflowPricing(pricing *pool.PricingTable) WorkflowOption {
+	return func(r *WorkflowRunner) { r.pricing = pricing }
 }
 
 // WithWorkflowModelOptions sets the generation options of every model call.
@@ -229,6 +276,15 @@ func WithWorkflowClusterMinTrust(minTrust float64) WorkflowOption {
 	}
 }
 
+// WithWorkflowReflectRetry enables reflect-retry-reward recovery when a node
+// is reworked after validation failure: the runner generates a structured
+// reflection grounded in the rework diagnostics, appends it after Input (keeping
+// the prompt prefix cacheable), and records an AgentExperience when the retry
+// succeeds.
+func WithWorkflowReflectRetry(enabled bool) WorkflowOption {
+	return func(r *WorkflowRunner) { r.reflectRetry = enabled }
+}
+
 // WithWorkflowTaintPolicy configures Information Flow Control (IFC) taint
 // tracking across workflow DAG nodes.
 func WithWorkflowTaintPolicy(policy TaintPolicy) WorkflowOption {
@@ -251,10 +307,38 @@ func WithWorkflowUntrustedInputs(keys ...string) WorkflowOption {
 	}
 }
 
+// WithWorkflowAccessRole stamps the caller's governance access role onto every
+// execution graph step recorded by this runner for compliance auditing.
+func WithWorkflowAccessRole(role string) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		r.accessRole = strings.TrimSpace(role)
+	}
+}
+
+// WithWorkflowRetentionPolicy stamps the compliance retention policy name onto
+// every execution graph step recorded by this runner.
+func WithWorkflowRetentionPolicy(policy string) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		r.retentionPolicy = strings.TrimSpace(policy)
+	}
+}
+
+// WithWorkflowSharedBus attaches a SharedFindingBus for multi-agent broadcast,
+// pub/sub, and request-grant handoffs with causal cursor ordering across nodes.
+func WithWorkflowSharedBus(bus *SharedFindingBus) WorkflowOption {
+	return func(r *WorkflowRunner) {
+		r.sharedBus = bus
+	}
+}
+
 // NewWorkflowRunner makes a runner over a CortexDB handle.
 func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner {
 	r := &WorkflowRunner{
 		db:              db,
+		nodeModels:      map[string]StructuredGenerator{},
+		kindModels:      map[string]StructuredGenerator{},
+		namedModels:     map[string]StructuredGenerator{},
+		pricing:         pool.DefaultPricingTable(),
 		tools:           map[string]ToolFunc{},
 		nodes:           map[string]NodeFunc{},
 		workers:         4,
@@ -271,6 +355,38 @@ func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner 
 		r.tracer = otel.GetTracerProvider().Tracer("agent-go/cortexbridge/workflow")
 	}
 	return r
+}
+
+// ForkFromNode forks a new executable workflow instance from a checkpointed
+// node boundary of an existing instance and runs it to completion.
+func (r *WorkflowRunner) ForkFromNode(ctx context.Context, req cortexdb.WorkflowForkRequest) (cortexdb.WorkflowInstance, error) {
+	forked, err := r.db.ForkWorkflowFromNode(ctx, req)
+	if err != nil {
+		return cortexdb.WorkflowInstance{}, err
+	}
+	return r.Run(ctx, forked.ID)
+}
+
+// CostStats delegates to CortexDB's execution graph cost-per-success analytics.
+func (r *WorkflowRunner) CostStats(ctx context.Context, req cortexdb.ExecutionCostStatsRequest) (*cortexdb.ExecutionCostStatsResponse, error) {
+	return r.db.ExecutionCostStats(ctx, req)
+}
+
+// RunIdleMaintenance delegates to CortexDB's idle memory tiering, learning GC,
+// experience consolidation, and optional PageRank refresh cycle.
+func (r *WorkflowRunner) RunIdleMaintenance(ctx context.Context, req cortexdb.IdleMaintenanceRequest) (*cortexdb.IdleMaintenanceResponse, error) {
+	return r.db.RunIdleMaintenance(ctx, req)
+}
+
+// AuditGovernance delegates to CortexDB's compliance audit query over the
+// execution graph.
+func (r *WorkflowRunner) AuditGovernance(ctx context.Context, req cortexdb.ExecutionAuditRequest) (*cortexdb.ExecutionAuditResponse, error) {
+	return r.db.AuditExecutionGovernance(ctx, req)
+}
+
+// SharedBus returns the SharedFindingBus configured on this runner, or nil.
+func (r *WorkflowRunner) SharedBus() *SharedFindingBus {
+	return r.sharedBus
 }
 
 // PlanChain delegates to CortexDB's vertical capability I/O dependency planner
@@ -313,6 +429,11 @@ func (r *WorkflowRunner) InstallTemplate(ctx context.Context, req cortexdb.DualG
 // Cancelling ctx stops the runner and leaves the instance as it is: the
 // leases it held lapse, and another runner picks their nodes up.
 func (r *WorkflowRunner) Run(ctx context.Context, instanceID string) (cortexdb.WorkflowInstance, error) {
+	if instInfo, err := r.db.GetWorkflowInstance(ctx, instanceID); err == nil && instInfo.Policy.DeadlineMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(instInfo.Policy.DeadlineMS)*time.Millisecond)
+		defer cancel()
+	}
 	ctx, runSpan := r.tracer.Start(ctx, "workflow.run", trace.WithAttributes(
 		attribute.String("workflow.instance_id", instanceID),
 		attribute.String("workflow.worker", r.worker),
@@ -426,8 +547,16 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 	defer span.End()
 	ctx = propagateCortexTrace(ctx)
 
+	parentCtx := ctx
+	nodeCtx := ctx
+	var nodeCancel context.CancelFunc
+	if c.BudgetMS > 0 {
+		nodeCtx, nodeCancel = context.WithTimeout(ctx, time.Duration(c.BudgetMS)*time.Millisecond)
+		defer nodeCancel()
+	}
+
 	run := &NodeRun{Claim: c, runner: r}
-	if taintReason := r.resolveInitialNodeTaint(ctx, c); taintReason != "" {
+	if taintReason := r.resolveInitialNodeTaint(nodeCtx, c); taintReason != "" {
 		run.markTainted(taintReason)
 		span.SetAttributes(
 			attribute.Bool("workflow.ifc.tainted", true),
@@ -438,18 +567,25 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 	if fn == nil {
 		fn = r.defaultNode(c.Kind)
 	}
-	res, err := fn(ctx, run)
-	if ctx.Err() != nil {
-		// Stopped: leave the lease to lapse rather than report a failure
+	res, err := fn(nodeCtx, run)
+	if parentCtx.Err() != nil {
+		// Parent stopped: leave the lease to lapse rather than report a failure
 		// that was ours, not the node's.
-		span.RecordError(ctx.Err())
-		span.SetStatus(codes.Error, ctx.Err().Error())
-		return ctx.Err()
+		span.RecordError(parentCtx.Err())
+		span.SetStatus(codes.Error, parentCtx.Err().Error())
+		return parentCtx.Err()
 	}
-	promptTok, compTok, cachedTok, modelName := run.usageSummary()
+	if err == nil && nodeCtx.Err() != nil {
+		err = fmt.Errorf("node %s exceeded latency budget (%dms): %w", c.NodeID, c.BudgetMS, nodeCtx.Err())
+	}
+	promptTok, compTok, cachedTok, estCost, modelName, escalations := run.usageSummary()
 	tokens := res.Tokens
 	if tokens == 0 {
 		tokens = int64(promptTok + compTok)
+	}
+	costUSD := res.CostUSD
+	if costUSD == 0 {
+		costUSD = estCost
 	}
 	if promptTok > 0 || compTok > 0 {
 		span.SetAttributes(
@@ -458,8 +594,14 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 			attribute.Int("gen_ai.usage.cached_input_tokens", cachedTok),
 		)
 	}
+	if costUSD > 0 {
+		span.SetAttributes(attribute.Float64("gen_ai.usage.cost_usd", costUSD))
+	}
 	if modelName != "" {
 		span.SetAttributes(attribute.String("gen_ai.response.model", modelName))
+	}
+	if escalations > 0 {
+		span.SetAttributes(attribute.Int("workflow.llm.escalations", escalations))
 	}
 	if res.Branch != "" {
 		span.SetAttributes(attribute.String("workflow.branch", res.Branch))
@@ -468,16 +610,28 @@ func (r *WorkflowRunner) runNode(ctx context.Context, c cortexdb.WorkflowClaim) 
 		span.SetAttributes(attribute.Bool("workflow.passed", *res.Passed))
 	}
 
+	var gov *cortexdb.StepGovernance
+	humanReview := run.HumanReviewRequired()
+	if r.accessRole != "" || r.retentionPolicy != "" || humanReview {
+		gov = &cortexdb.StepGovernance{
+			AccessRole:          r.accessRole,
+			HumanReviewRequired: humanReview,
+			RetentionPolicy:     r.retentionPolicy,
+		}
+	}
+
 	report := cortexdb.WorkflowReportRequest{InstanceID: c.InstanceID, NodeID: c.NodeID, Lease: c.Lease,
 		Output: res.Output, Branch: res.Branch, Passed: res.Passed, Reason: res.Reason, Patch: res.Patch,
-		Tokens: tokens, CostUSD: res.CostUSD, Confidence: res.Confidence}
+		Tokens: tokens, CostUSD: costUSD, Confidence: res.Confidence, ModelID: modelName, Escalations: escalations,
+		Governance: gov}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		report = cortexdb.WorkflowReportRequest{InstanceID: c.InstanceID, NodeID: c.NodeID, Lease: c.Lease,
-			Status: cortexdb.WorkflowFailed, Error: err.Error(), Tokens: report.Tokens, CostUSD: report.CostUSD}
+			Status: cortexdb.WorkflowFailed, Error: err.Error(), Tokens: report.Tokens, CostUSD: report.CostUSD,
+			ModelID: modelName, Escalations: escalations, Governance: gov}
 	}
-	if _, err := r.db.ReportWorkflowNode(ctx, report); err != nil {
+	if _, err := r.db.ReportWorkflowNode(parentCtx, report); err != nil {
 		if errors.Is(err, cortexdb.ErrWorkflowRefused) {
 			r.logger.Warn("workflow report refused", "instance", c.InstanceID, "node", c.NodeID, "attempt", c.Attempt, "err", err)
 			return nil
@@ -513,8 +667,33 @@ type NodeRun struct {
 	completionTokens int
 	cachedTokens     int
 	lastCallTokens   int64
-	model            string
-	taintReason      string
+	costUSD          float64
+	escalations         int
+	model               string
+	taintReason         string
+	humanReviewRequired bool
+}
+
+// SharedBus returns the runner's SharedFindingBus, or nil if none was attached.
+func (n *NodeRun) SharedBus() *SharedFindingBus {
+	if n == nil || n.runner == nil {
+		return nil
+	}
+	return n.runner.sharedBus
+}
+
+// HumanReviewRequired reports whether this node crossed an approval gate or
+// taint-escalated human review check during execution.
+func (n *NodeRun) HumanReviewRequired() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.humanReviewRequired
+}
+
+func (n *NodeRun) markHumanReview() {
+	n.mu.Lock()
+	n.humanReviewRequired = true
+	n.mu.Unlock()
 }
 
 // IsTainted reports whether this node has processed untrusted data under IFC
@@ -622,9 +801,18 @@ func (n *NodeRun) recordUsage(u *domain.TokenUsage, model string) {
 		n.completionTokens += u.CompletionTokens
 		n.cachedTokens += u.CachedPromptTokens
 		n.lastCallTokens = int64(u.PromptTokens + u.CompletionTokens)
+		if n.runner != nil && n.runner.pricing != nil {
+			n.costUSD += n.runner.pricing.EstimateCostUSD(firstNonEmptyModel(model, n.model, n.Claim.Model), u)
+		}
 	} else {
 		n.lastCallTokens = 0
 	}
+}
+
+func (n *NodeRun) recordEscalation() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.escalations++
 }
 
 func (n *NodeRun) consumeLastCallTokens() int64 {
@@ -635,10 +823,19 @@ func (n *NodeRun) consumeLastCallTokens() int64 {
 	return t
 }
 
-func (n *NodeRun) usageSummary() (prompt, completion, cached int, model string) {
+func (n *NodeRun) usageSummary() (prompt, completion, cached int, costUSD float64, model string, escalations int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.promptTokens, n.completionTokens, n.cachedTokens, n.model
+	return n.promptTokens, n.completionTokens, n.cachedTokens, n.costUSD, n.model, n.escalations
+}
+
+func firstNonEmptyModel(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // Call calls a registered tool the node names. The store checks the
@@ -749,6 +946,7 @@ func (n *NodeRun) enforceToolGates(ctx context.Context, span trace.Span, spec co
 	if !requireApproval {
 		return nil
 	}
+	n.markHumanReview()
 	auditReason := ""
 	if taintReason != "" && r.taintPolicy == TaintPolicyRequireApproval {
 		auditReason = "tainted data escalation: " + taintReason
@@ -901,48 +1099,159 @@ func (n *NodeRun) toolKind(name string) string {
 	return ""
 }
 
-// Ask asks the model for a value meeting schema. When the node names a
-// registered model tool, the question goes through it and is on the record
-// as that tool's call; otherwise it goes straight to the runner's model.
+func (r *WorkflowRunner) resolveGenerator(c cortexdb.WorkflowClaim, modelHint, tierHint string) (StructuredGenerator, string) {
+	if m := r.nodeModels[c.NodeID]; m != nil && modelHint == "" && tierHint == "" {
+		return m, c.Model
+	}
+	if modelHint != "" {
+		if m := r.namedModels[modelHint]; m != nil {
+			return m, modelHint
+		}
+	}
+	if tierHint != "" {
+		if m := r.namedModels[tierHint]; m != nil {
+			return m, modelHint
+		}
+	}
+	if c.Model != "" {
+		if m := r.namedModels[c.Model]; m != nil {
+			return m, c.Model
+		}
+	}
+	if c.ModelTier != "" {
+		if m := r.namedModels[c.ModelTier]; m != nil {
+			return m, c.Model
+		}
+	}
+	if m := r.kindModels[c.Kind]; m != nil {
+		return m, firstNonEmptyModel(modelHint, c.Model)
+	}
+	return r.model, firstNonEmptyModel(modelHint, c.Model)
+}
+
+func (r *WorkflowRunner) effectiveModelOptionsForClaim(c cortexdb.WorkflowClaim, modelOverride string) *domain.GenerationOptions {
+	base := r.effectiveModelOptions()
+	var opts domain.GenerationOptions
+	if base != nil {
+		opts = *base
+	}
+	changed := base != nil
+	if m := strings.TrimSpace(modelOverride); m != "" {
+		opts.Model = m
+		changed = true
+	}
+	if c.Thinking != nil {
+		think := *c.Thinking
+		opts.Think = &think
+		opts.Reasoning = think
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return &opts
+}
+
+func (n *NodeRun) invokeGenerator(ctx context.Context, gen StructuredGenerator, prompt string, schema map[string]any, modelOverride string) (map[string]any, string, error) {
+	r := n.runner
+	ctx, span := r.tracer.Start(ctx, "workflow.llm", trace.WithAttributes(
+		attribute.String("workflow.instance_id", n.Claim.InstanceID),
+		attribute.String("workflow.node_id", n.Claim.NodeID),
+		attribute.String("workflow.node_kind", n.Claim.Kind),
+		attribute.Int("workflow.attempt", n.Claim.Attempt),
+	))
+	defer span.End()
+
+	opts := r.effectiveModelOptionsForClaim(n.Claim, modelOverride)
+	res, err := gen.GenerateStructured(ctx, prompt, schema, opts)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, modelOverride, err
+	}
+	resolvedModel := firstNonEmptyModel(res.Model, modelOverride)
+	n.recordUsage(res.Usage, resolvedModel)
+	if resolvedModel != "" {
+		span.SetAttributes(attribute.String("gen_ai.response.model", resolvedModel))
+	}
+	if res.Usage != nil {
+		span.SetAttributes(
+			attribute.Int("gen_ai.usage.input_tokens", res.Usage.PromptTokens),
+			attribute.Int("gen_ai.usage.output_tokens", res.Usage.CompletionTokens),
+			attribute.Int("gen_ai.usage.cached_input_tokens", res.Usage.CachedPromptTokens),
+		)
+	}
+	if !res.Valid {
+		err := fmt.Errorf("the model's answer does not meet the schema: %s", truncate(res.Raw, 300))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, resolvedModel, err
+	}
+	obj, err := structuredObject(res)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, resolvedModel, err
+	}
+	return obj, resolvedModel, nil
+}
+
+// Ask asks the model for a value meeting schema. Supports per-node/kind/tier
+// routing and threshold-based cascade escalation (WorkflowClaim.Cascade). When
+// the node names a registered model tool, the question goes through it and is
+// on the record as that tool's call.
 func (n *NodeRun) Ask(ctx context.Context, prompt string, schema map[string]any) (map[string]any, error) {
 	r := n.runner
-	if r.model == nil {
-		return nil, fmt.Errorf("node %s (%s) needs a model: pass WithWorkflowModel", n.Claim.NodeID, n.Claim.Kind)
-	}
 	ask := func(ctx context.Context, _ map[string]any) (any, error) {
-		ctx, span := r.tracer.Start(ctx, "workflow.llm", trace.WithAttributes(
-			attribute.String("workflow.instance_id", n.Claim.InstanceID),
-			attribute.String("workflow.node_id", n.Claim.NodeID),
-			attribute.String("workflow.node_kind", n.Claim.Kind),
-			attribute.Int("workflow.attempt", n.Claim.Attempt),
-		))
-		defer span.End()
-
-		opts := r.effectiveModelOptions()
-		res, err := r.model.GenerateStructured(ctx, prompt, schema, opts)
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-			return nil, err
+		if len(n.Claim.Cascade) > 0 {
+			var lastErr error
+			for idx, rung := range n.Claim.Cascade {
+				gen, modelOverride := r.resolveGenerator(n.Claim, rung.Model, rung.Tier)
+				if gen == nil {
+					lastErr = fmt.Errorf("node %s cascade rung %d (%s/%s) has no model generator", n.Claim.NodeID, idx, rung.Model, rung.Tier)
+					continue
+				}
+				obj, resolvedModel, err := n.invokeGenerator(ctx, gen, prompt, schema, modelOverride)
+				isLast := idx == len(n.Claim.Cascade)-1
+				if err == nil {
+					if isLast || rung.MinConfidence <= 0 {
+						return obj, nil
+					}
+					if conf, ok := extractConfidence(obj); ok && conf >= rung.MinConfidence {
+						return obj, nil
+					}
+					// Confidence below threshold: escalate unless latency deadline is nearly spent.
+					if ctx.Err() != nil {
+						return obj, nil
+					}
+					n.recordEscalation()
+					trace.SpanFromContext(ctx).AddEvent("workflow.llm.escalate", trace.WithAttributes(
+						attribute.String("workflow.node_id", n.Claim.NodeID),
+						attribute.String("workflow.cascade.from_model", resolvedModel),
+						attribute.Int("workflow.cascade.rung", idx),
+						attribute.Float64("workflow.cascade.min_confidence", rung.MinConfidence),
+					))
+					continue
+				}
+				lastErr = err
+				if !isLast && ctx.Err() == nil {
+					n.recordEscalation()
+					trace.SpanFromContext(ctx).AddEvent("workflow.llm.escalate", trace.WithAttributes(
+						attribute.String("workflow.node_id", n.Claim.NodeID),
+						attribute.String("workflow.cascade.from_model", resolvedModel),
+						attribute.Int("workflow.cascade.rung", idx),
+						attribute.String("workflow.cascade.reason", err.Error()),
+					))
+				}
+			}
+			return nil, lastErr
 		}
-		n.recordUsage(res.Usage, res.Model)
-		if res.Model != "" {
-			span.SetAttributes(attribute.String("gen_ai.response.model", res.Model))
+		gen, modelOverride := r.resolveGenerator(n.Claim, "", "")
+		if gen == nil {
+			return nil, fmt.Errorf("node %s (%s) needs a model: pass WithWorkflowModel", n.Claim.NodeID, n.Claim.Kind)
 		}
-		if res.Usage != nil {
-			span.SetAttributes(
-				attribute.Int("gen_ai.usage.input_tokens", res.Usage.PromptTokens),
-				attribute.Int("gen_ai.usage.output_tokens", res.Usage.CompletionTokens),
-				attribute.Int("gen_ai.usage.cached_input_tokens", res.Usage.CachedPromptTokens),
-			)
-		}
-		if !res.Valid {
-			err := fmt.Errorf("the model's answer does not meet the schema: %s", truncate(res.Raw, 300))
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-			return nil, err
-		}
-		return structuredObject(res)
+		obj, _, err := n.invokeGenerator(ctx, gen, prompt, schema, modelOverride)
+		return obj, err
 	}
 	for _, t := range n.Claim.Tools {
 		if t.Kind != cortexdb.WorkflowToolModel {
@@ -971,6 +1280,21 @@ func (n *NodeRun) Ask(ctx context.Context, prompt string, schema map[string]any)
 		return nil, err
 	}
 	return out.(map[string]any), nil
+}
+
+func extractConfidence(obj map[string]any) (float64, bool) {
+	if obj == nil {
+		return 0, false
+	}
+	switch v := obj["confidence"].(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	}
+	return 0, false
 }
 
 // callWith records a call to a registered tool around fn.
@@ -1005,6 +1329,19 @@ func (r *WorkflowRunner) reason(ctx context.Context, n *NodeRun) (NodeResult, er
 	if len(output) == 0 {
 		output = map[string]any{"type": "object"}
 	}
+
+	// Bounded interleaved tool-calling loop when the reasoning node declares
+	// MaxToolTurns > 0 and non-model tools.
+	var actionTools []string
+	for _, t := range c.Tools {
+		if t.Kind != cortexdb.WorkflowToolModel {
+			actionTools = append(actionTools, t.Name)
+		}
+	}
+	if c.MaxToolTurns > 0 && len(actionTools) > 0 && !c.Replan {
+		return r.reasonWithToolLoop(ctx, n, output, actionTools)
+	}
+
 	schema := output
 	if c.Replan {
 		schema = map[string]any{
@@ -1016,16 +1353,49 @@ func (r *WorkflowRunner) reason(ctx context.Context, n *NodeRun) (NodeResult, er
 			},
 		}
 	}
-	answer, err := n.Ask(ctx, nodePrompt(c, ""), schema)
+	var reflection string
+	if r.reflectRetry && len(c.Rework) > 0 && c.Kind == cortexdb.WorkflowReasoning {
+		if ref, rerr := n.generateReworkReflection(ctx); rerr == nil && ref != "" {
+			reflection = ref
+			trace.SpanFromContext(ctx).AddEvent("workflow.rrr.reflect", trace.WithAttributes(
+				attribute.String("workflow.node_id", c.NodeID),
+				attribute.String("workflow.rrr.reflection", truncate(ref, 400)),
+			))
+		}
+	}
+
+	prompt := nodePrompt(c, "")
+	if reflection != "" {
+		prompt += "\nSelf-reflection on prior failure:\n" + reflection + "\nApply this correction now.\n"
+	}
+	answer, err := n.Ask(ctx, prompt, schema)
 	if err != nil {
 		return NodeResult{}, err
 	}
+	if reflection != "" {
+		_, _ = r.db.SaveExperience(ctx, cortexdb.AgentExperience{
+			TaskType:       c.NodeID,
+			ActionTaken:    "reflect_retry",
+			ContextSummary: fmt.Sprintf("instance=%s attempt=%d", c.InstanceID, c.Attempt),
+			Outcome:        "success",
+			Lesson:         reflection,
+			Confidence:     0.85,
+		})
+	}
 	if !c.Replan {
-		return NodeResult{Output: stripOptionalNulls(c.OutputSchema, answer)}, nil
+		cleaned := stripOptionalNulls(c.OutputSchema, answer)
+		res := NodeResult{Output: cleaned}
+		if conf, ok := extractConfidence(cleaned); ok {
+			res.Confidence = &conf
+		}
+		return res, nil
 	}
 	res := NodeResult{}
 	out, _ := answer["output"].(map[string]any)
 	res.Output = stripOptionalNulls(c.OutputSchema, out)
+	if conf, ok := extractConfidence(res.Output); ok {
+		res.Confidence = &conf
+	}
 	if raw, ok := answer["patch"]; ok && raw != nil {
 		var patch cortexdb.WorkflowPatch
 		if err := remarshal(raw, &patch); err != nil {
@@ -1034,6 +1404,107 @@ func (r *WorkflowRunner) reason(ctx context.Context, n *NodeRun) (NodeResult, er
 		if len(patch.Add)+len(patch.Replace)+len(patch.Cancel) > 0 {
 			res.Patch = &patch
 		}
+	}
+	return res, nil
+}
+
+func (n *NodeRun) generateReworkReflection(ctx context.Context) (string, error) {
+	reworkJSON, _ := json.Marshal(n.Claim.Rework)
+	schema := map[string]any{
+		"type":     "object",
+		"required": []any{"failure_mode", "correction"},
+		"properties": map[string]any{
+			"failure_mode": map[string]any{"type": "string"},
+			"failure_step": map[string]any{"type": "string"},
+			"correction":   map[string]any{"type": "string"},
+		},
+	}
+	prompt := fmt.Sprintf("Your previous attempt at node %q failed validation with diagnostic feedback:\n%s\n\nIdentify the exact failure_mode, failure_step, and concrete correction grounded strictly in this feedback.", n.Claim.NodeID, string(reworkJSON))
+	ans, err := n.Ask(ctx, prompt, schema)
+	if err != nil {
+		return "", err
+	}
+	mode, _ := ans["failure_mode"].(string)
+	step, _ := ans["failure_step"].(string)
+	corr, _ := ans["correction"].(string)
+	return strings.TrimSpace(fmt.Sprintf("[%s @ %s] %s", mode, step, corr)), nil
+}
+
+// reasonWithToolLoop executes a bounded reasoning + tool-calling loop inside a
+// WorkflowReasoning node, routing every tool call through NodeRun.Call (so
+// schema checks, IFC taint tracking, approval gates, and cluster failover all
+// remain enforced) while appending tool results after the Input prefix to
+// preserve KV prompt-cache hits.
+func (r *WorkflowRunner) reasonWithToolLoop(ctx context.Context, n *NodeRun, outputSchema map[string]any, toolNames []string) (NodeResult, error) {
+	c := n.Claim
+	toolEnum := make([]any, len(toolNames))
+	for i, name := range toolNames {
+		toolEnum[i] = name
+	}
+	loopSchema := map[string]any{
+		"type":     "object",
+		"required": []any{"action"},
+		"properties": map[string]any{
+			"action":    map[string]any{"type": "string", "enum": []any{"tool_call", "final"}},
+			"tool_name": map[string]any{"type": "string", "enum": toolEnum},
+			"tool_args": map[string]any{"type": "object", "additionalProperties": true},
+			"final":     outputSchema,
+		},
+	}
+
+	basePrompt := nodePrompt(c, "You may either call one of the available tools ("+strings.Join(toolNames, ", ")+") by returning action=\"tool_call\" with tool_name and tool_args, or finish by returning action=\"final\" with final.")
+	var traceBuf strings.Builder
+
+	for turn := 1; turn <= c.MaxToolTurns; turn++ {
+		prompt := basePrompt
+		if traceBuf.Len() > 0 {
+			prompt += "\nTool observations so far:\n" + traceBuf.String()
+		}
+		ans, err := n.Ask(ctx, prompt, loopSchema)
+		if err != nil {
+			return NodeResult{}, err
+		}
+		action, _ := ans["action"].(string)
+		if action == "final" {
+			finalObj, _ := ans["final"].(map[string]any)
+			cleaned := stripOptionalNulls(c.OutputSchema, finalObj)
+			res := NodeResult{Output: cleaned}
+			if conf, ok := extractConfidence(cleaned); ok {
+				res.Confidence = &conf
+			}
+			return res, nil
+		}
+		toolName, _ := ans["tool_name"].(string)
+		if toolName == "" {
+			return NodeResult{}, fmt.Errorf("reasoning tool loop turn %d: missing tool_name", turn)
+		}
+		toolArgs, _ := ans["tool_args"].(map[string]any)
+		if toolArgs == nil {
+			toolArgs = map[string]any{}
+		}
+		toolRes, err := n.Call(ctx, toolName, toolArgs)
+		if err != nil {
+			// Preserve hard security/approval denials immediately rather than feeding back.
+			if errors.Is(err, ErrTaintViolation) || errors.Is(err, ErrApprovalRequired) {
+				return NodeResult{}, err
+			}
+			fmt.Fprintf(&traceBuf, "Turn %d: %s(%v) -> ERROR: %s\n", turn, toolName, toolArgs, err.Error())
+			continue
+		}
+		resJSON, _ := json.Marshal(toolRes)
+		fmt.Fprintf(&traceBuf, "Turn %d: %s(%v) -> %s\n", turn, toolName, toolArgs, truncate(string(resJSON), 1500))
+	}
+
+	// Final synthesis turn after tool budget is exhausted.
+	finalPrompt := basePrompt + "\nTool observations so far:\n" + traceBuf.String() + "\nNow produce the final structured output."
+	finalAns, err := n.Ask(ctx, finalPrompt, outputSchema)
+	if err != nil {
+		return NodeResult{}, err
+	}
+	cleaned := stripOptionalNulls(c.OutputSchema, finalAns)
+	res := NodeResult{Output: cleaned}
+	if conf, ok := extractConfidence(cleaned); ok {
+		res.Confidence = &conf
 	}
 	return res, nil
 }
