@@ -42,12 +42,22 @@ type WorkflowRunner struct {
 	model    StructuredGenerator
 	tools    map[string]ToolFunc
 	nodes    map[string]NodeFunc
+	approve  ApprovalFunc
 	workers  int
 	worker   string
 	idle     time.Duration
 	logger   *slog.Logger
 	modelOpt *domain.GenerationOptions
 }
+
+// ApprovalFunc authorizes invoking a registered workflow tool whose capability
+// declares RequiresApproval: true. Returning a non-nil error blocks execution
+// before the tool is called.
+type ApprovalFunc func(ctx context.Context, claim cortexdb.WorkflowClaim, tool cortexdb.WorkflowTool, args map[string]any) error
+
+// ErrApprovalRequired is returned when a workflow node attempts to invoke a
+// tool with RequiresApproval: true and no ApprovalFunc was configured.
+var ErrApprovalRequired = errors.New("cortexbridge: workflow tool requires approval")
 
 // StructuredGenerator is the model a runner asks: any agent-go generator
 // (an LLM service, a pool) has this method.
@@ -143,6 +153,13 @@ func WithWorkflowLogger(l *slog.Logger) WorkflowOption {
 	}
 }
 
+// WithWorkflowApproval sets the approval gate invoked before calling any
+// registered workflow tool with RequiresApproval: true. Without it, tools that
+// require approval fail closed with ErrApprovalRequired.
+func WithWorkflowApproval(fn ApprovalFunc) WorkflowOption {
+	return func(r *WorkflowRunner) { r.approve = fn }
+}
+
 // NewWorkflowRunner makes a runner over a CortexDB handle.
 func NewWorkflowRunner(db *cortexdb.DB, opts ...WorkflowOption) *WorkflowRunner {
 	r := &WorkflowRunner{db: db, tools: map[string]ToolFunc{}, nodes: map[string]NodeFunc{},
@@ -160,6 +177,13 @@ func (r *WorkflowRunner) Start(ctx context.Context, req cortexdb.WorkflowStartRe
 		return cortexdb.WorkflowInstance{}, err
 	}
 	return r.Run(ctx, inst.ID)
+}
+
+// InstallTemplate installs one of CortexDB's built-in Dual-Graph starter
+// templates (incident_triage, verified_research, change_impact) into the
+// backing database.
+func (r *WorkflowRunner) InstallTemplate(ctx context.Context, req cortexdb.DualGraphTemplateInstallRequest) (*cortexdb.DualGraphTemplateInstallResponse, error) {
+	return r.db.InstallDualGraphTemplate(ctx, req)
 }
 
 // Run works on an instance until it is no longer running — completed,
@@ -309,11 +333,20 @@ type NodeRun struct {
 
 // Call calls a registered tool the node names. The store checks the
 // arguments before the call and the result after it, and records both; a
-// graph_write tool CortexDB holds is run by the store itself.
+// graph_write tool CortexDB holds is run by the store itself. Tools declaring
+// RequiresApproval must pass the runner's ApprovalFunc first.
 func (n *NodeRun) Call(ctx context.Context, tool string, args map[string]any) (any, error) {
 	r := n.runner
 	start := cortexdb.WorkflowToolCallStart{InstanceID: n.Claim.InstanceID, NodeID: n.Claim.NodeID, Lease: n.Claim.Lease, Tool: tool, Args: args}
 	name, _, _ := strings.Cut(tool, "@")
+	if spec, ok := n.toolSpec(name); ok && spec.RequiresApproval {
+		if r.approve == nil {
+			return nil, fmt.Errorf("%w: %s (pass WithWorkflowApproval)", ErrApprovalRequired, spec.Name)
+		}
+		if err := r.approve(ctx, n.Claim, spec, args); err != nil {
+			return nil, fmt.Errorf("approval denied for %s: %w", spec.Name, err)
+		}
+	}
 	if _, ok := r.tools[name]; !ok && n.toolKind(name) == cortexdb.WorkflowToolGraphWrite {
 		return r.db.InvokeWorkflowTool(ctx, start)
 	}
@@ -324,11 +357,18 @@ func (n *NodeRun) Call(ctx context.Context, tool string, args map[string]any) (a
 	return n.callWith(ctx, tool, args, fn)
 }
 
-func (n *NodeRun) toolKind(name string) string {
+func (n *NodeRun) toolSpec(name string) (cortexdb.WorkflowTool, bool) {
 	for _, t := range n.Claim.Tools {
 		if t.Name == name {
-			return t.Kind
+			return t, true
 		}
+	}
+	return cortexdb.WorkflowTool{}, false
+}
+
+func (n *NodeRun) toolKind(name string) string {
+	if t, ok := n.toolSpec(name); ok {
+		return t.Kind
 	}
 	return ""
 }
@@ -480,7 +520,11 @@ func (r *WorkflowRunner) validate(ctx context.Context, n *NodeRun) (NodeResult, 
 			"reason": map[string]any{"type": "string", "description": "what is wrong, or why it holds"},
 		},
 	}
-	answer, err := n.Ask(ctx, nodePrompt(c, "Check the output of "+strings.Join(c.Validates, ", ")+" (under \"validated\" in the input). Pass it only if it does what the node set out to do."), schema)
+	task := "Check the output of " + strings.Join(c.Validates, ", ") + " (under \"validated\" in the input). Pass it only if it does what the node set out to do."
+	if _, hasChecks := c.Input["_checks"]; hasChecks {
+		task += " Deterministic vertical-graph checks already ran and are attached under \"_checks\" and \"_checks_passed\" in the input; do not pass if \"_checks_passed\" is false unless you explicitly justify why."
+	}
+	answer, err := n.Ask(ctx, nodePrompt(c, task), schema)
 	if err != nil {
 		return NodeResult{}, err
 	}
