@@ -20,17 +20,18 @@ session, and records and traverses a dependency graph in CortexDB.
 
 Everything AgentGo persists — `agentgo.db` (sessions, checkpoints, plans, tool
 reliability) and file memory — lives under `AGENTGO_HOME`, default
-`~/.agentgo`. Set it for anything that is not your main install: tests,
-examples, a second app on the same machine. Two apps sharing one home share
-one database.
+`~/.agentgo`. Pass `Builder.WithHome(dir)` for anything that is not your main
+install (tests, examples, a second app in the same process) without mutating
+`AGENTGO_HOME`, or use `Builder.WithInMemory()` for an ephemeral service that
+writes nothing to disk.
 
 ## 2. The model
 
-Any OpenAI-compatible endpoint:
+Any OpenAI-compatible endpoint (or native Anthropic):
 
 ```go
-llm, _ := pool.NewClient("main", baseURL, apiKey, "deepseek-v4-flash")
-svc, _ := agent.New("assistant").WithLLM(llm).Build()
+llm, _ := pool.FromEnv() // or pool.NewDeepSeek / NewOpenAI / NewAnthropic / NewOllama / NewClient
+svc, _ := agent.New("assistant").WithHome(home).WithLLM(llm).Build()
 defer svc.Close()
 ```
 

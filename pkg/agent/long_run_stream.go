@@ -12,6 +12,7 @@
 //
 // So: the same supervisor, with its segments' events forwarded as they happen
 // and the LongRunResult delivered at the end.
+
 package agent
 
 import "context"

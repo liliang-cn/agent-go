@@ -13,6 +13,7 @@
 //
 // The Service already owns the database the checkpoints belong in. It should
 // use it.
+
 package agent
 
 import (

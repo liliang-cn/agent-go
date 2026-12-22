@@ -251,24 +251,39 @@ func (c *Config) ensureLayout() {
 
 // --- Loading ---
 
+// Load loads runtime configuration from AGENTGO_HOME (default ~/.agentgo).
 func Load() (*Config, error) {
+	home := os.Getenv("AGENTGO_HOME")
+	if home == "" {
+		home = "~/.agentgo"
+	}
+	return LoadFromHome(home)
+}
+
+// LoadFromHome loads runtime configuration from a specific home directory
+// without mutating the process-global AGENTGO_HOME environment variable.
+func LoadFromHome(home string) (*Config, error) {
 	configLoadMu.Lock()
 	defer configLoadMu.Unlock()
 
-	// 1. Determine AGENTGO_HOME.
-	home := os.Getenv("AGENTGO_HOME")
 	if home == "" {
 		home = "~/.agentgo"
 	}
 	home = expandHomePath(home)
 
-	config := defaultConfig(home)
-	config.ApplyHomeLayout()
-	if err := config.LoadDBBackedRuntime(); err != nil {
+	cfg := defaultConfig(home)
+	cfg.ApplyHomeLayout()
+	if err := cfg.LoadDBBackedRuntime(); err != nil {
 		return nil, err
 	}
 
-	return config, nil
+	return cfg, nil
+}
+
+// NewInMemory returns a default Config that does not create directories or
+// touch ~/.agentgo on disk. Useful for stateless services and unit tests.
+func NewInMemory() *Config {
+	return defaultConfig("")
 }
 
 func defaultConfig(home string) *Config {

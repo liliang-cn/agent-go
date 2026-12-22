@@ -15,6 +15,7 @@
 //
 // So the runtime treats truncation as its own outcome: raise the budget and
 // ask again, rather than hand a severed turn to the lints.
+
 package agent
 
 import (

@@ -111,13 +111,12 @@ func (s *Service) Ask(ctx context.Context, message string) (string, error) {
 
 // Stream sends a message and streams the agent's reply token-by-token as a <-chan string.
 // The channel is closed when the response is complete. Errors are swallowed; for
-// full event details (tool calls, sources, errors) use RunStream() instead.
+// error-aware streaming use [Service.StreamIter], and for full runtime events
+// (tool calls, sources, errors) use [Service.RunStreamIter] or [Service.RunStreamWithOptions].
 //
 //	for token := range svc.Stream(ctx, "Write a poem") {
 //	    fmt.Print(token)
 //	}
-//
-// For multi-turn conversations, use ChatStream() instead.
 func (s *Service) Stream(ctx context.Context, message string) <-chan string {
 	ch := make(chan string, 32)
 	events, err := s.RunStream(ctx, message)

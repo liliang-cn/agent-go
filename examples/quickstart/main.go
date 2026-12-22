@@ -1,11 +1,15 @@
 // Package main demonstrates the simplest way to get started with AgentGo.
 //
-// One agent, one loop. Capabilities such as memory, MCP, skills and RAG
-// attach to it as needed; examples/integration wires the common ones together.
+// One agent, one loop. Set any provider credential in your environment
+// (DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, DASHSCOPE_API_KEY,
+// OLLAMA_MODEL, or LLM_BASE_URL+LLM_MODEL), or configure a provider in
+// AGENTGO_HOME/data/agentgo.db.
 //
 // Usage:
 //
-//	go run examples/quickstart/main.go
+//	OPENAI_API_KEY=... go run ./examples/quickstart
+//	DEEPSEEK_API_KEY=... go run ./examples/quickstart
+//	OLLAMA_MODEL=qwen3:8b go run ./examples/quickstart
 package main
 
 import (
@@ -15,81 +19,87 @@ import (
 	"time"
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
+	"github.com/liliang-cn/agent-go/v3/pkg/pool"
 )
 
+type addArgs struct {
+	A int `json:"a" desc:"First integer" required:"true"`
+	B int `json:"b" desc:"Second integer" required:"true"`
+}
+
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	fmt.Println("=== AgentGo Quickstart ===")
 	fmt.Println()
 
-	// Create an agent - runtime configuration is loaded from AGENTGO_HOME + agentgo.db
-	svc, err := agent.New("quickstart").Build()
+	// Build an ephemeral, in-memory agent with one typed tool.
+	b := agent.New("quickstart").
+		WithInMemory().
+		WithPrompt("You are a concise Go assistant.").
+		WithTool(agent.NewTool("add", "Add two integers",
+			func(_ context.Context, args *addArgs) (any, error) {
+				return args.A + args.B, nil
+			},
+		).WithReadOnly(true))
+
+	// Auto-detect an LLM from environment variables; fall back to agentgo.db
+	// when none are set.
+	if llm, err := pool.FromEnv(); err == nil {
+		b.WithLLM(llm)
+	}
+
+	svc, err := b.Build()
 	if err != nil {
-		log.Fatalf("Failed to create agent: %v", err)
+		log.Fatalf("Failed to create agent (set DEEPSEEK_API_KEY / OPENAI_API_KEY / OLLAMA_MODEL, or configure agentgo.db): %v", err)
 	}
 	defer svc.Close()
 
-	// Ask() — the simplest API: returns (string, error) directly.
-	fmt.Println("Q: What can you help me with?")
-	fmt.Print("A: ")
-
-	reply, err := svc.Ask(ctx, "What can you help me with? Give a brief answer.")
+	// 1. Ask() — single question, plain string reply.
+	fmt.Println("Q: What is 19 + 23? Use the add tool.")
+	reply, err := svc.Ask(ctx, "What is 19 + 23? Use the add tool.")
 	if err != nil {
-		log.Fatalf("Failed: %v", err)
+		log.Fatalf("Ask failed: %v", err)
 	}
-	fmt.Println(reply)
+	fmt.Printf("A: %s\n\n", reply)
 
-	fmt.Println()
-
-	// Chat() — multi-turn conversation, returns *ExecutionResult with
-	// session ID, sources and usage. Use result.Text() for the reply.
-	fmt.Println("Q: What is 2+2?")
-	fmt.Print("A: ")
-
-	result, err := svc.Chat(ctx, "What is 2+2? Answer in one sentence.")
+	// 2. Chat() — multi-turn conversation keeping session state.
+	fmt.Println("Q: Remember that my favorite language is Go.")
+	if _, err := svc.Chat(ctx, "Remember that my favorite language is Go."); err != nil {
+		log.Fatalf("Chat failed: %v", err)
+	}
+	res, err := svc.Chat(ctx, "What is my favorite language? Answer in one word.")
 	if err != nil {
-		log.Fatalf("Failed: %v", err)
+		log.Fatalf("Chat failed: %v", err)
 	}
-	fmt.Println(result.Text())
+	fmt.Printf("A: %s\n\n", res.Text())
 
-	fmt.Println()
-
-	// Stream() — token-by-token streaming. The simplest streaming API.
-	// Returns <-chan string; loop over it to print tokens as they arrive.
+	// 3. StreamIter() — token streaming with error propagation.
 	fmt.Println("Q: Count from 1 to 5 (streamed):")
 	fmt.Print("A: ")
-
-	for token := range svc.Stream(ctx, "Count from 1 to 5, one number per line.") {
-		fmt.Print(token)
+	for chunk, err := range svc.StreamIter(ctx, "Count from 1 to 5, one number per line.") {
+		if err != nil {
+			log.Fatalf("\nStreamIter failed: %v", err)
+		}
+		fmt.Print(chunk)
 	}
-	fmt.Println()
+	fmt.Print("\n\n")
 
-	fmt.Println()
-	// RunStream() — full runtime event visibility. This is the API to use when
-	// you want turn stages, tool calls, tool states, and final completion events.
-	fmt.Println("Q: Briefly explain when you would use tools.")
-	fmt.Println("Runtime:")
-
-	events, err := svc.RunStream(ctx, "Briefly explain when you would use tools.")
-	if err != nil {
-		log.Fatalf("Failed to start RunStream: %v", err)
-	}
-	for evt := range events {
+	// 4. RunStreamIter() — full runtime event visibility.
+	fmt.Println("Q: Add 7 and 8 with the add tool:")
+	for evt, err := range svc.RunStreamIter(ctx, "Add 7 and 8 using the add tool.") {
+		if err != nil {
+			log.Fatalf("RunStreamIter failed: %v", err)
+		}
 		switch evt.Type {
-		case agent.EventTypeStateUpdate:
-			fmt.Printf("  [state] %v\n", evt.StateDelta)
+		case agent.EventTypeToolCall:
+			fmt.Printf("  [tool_call] %s %v\n", evt.ToolName, evt.ToolArgs)
+		case agent.EventTypeToolResult:
+			fmt.Printf("  [tool_result] %s => %v\n", evt.ToolName, evt.ToolResult)
 		case agent.EventTypePartial:
 			fmt.Print(evt.Content)
-		case agent.EventTypeToolCall:
-			fmt.Printf("\n  [tool_call] %s %v\n", evt.ToolName, evt.ToolArgs)
-		case agent.EventTypeToolResult:
-			fmt.Printf("\n  [tool_result] %s => %v\n", evt.ToolName, evt.ToolResult)
 		}
 	}
-	fmt.Println()
-
-	fmt.Println()
-	fmt.Println("✅ Done! Explore more examples in the examples/ directory.")
+	fmt.Println("\n\nDone! Explore more examples in the examples/ directory.")
 }

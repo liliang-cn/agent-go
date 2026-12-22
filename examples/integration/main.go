@@ -53,12 +53,12 @@ func main() {
 
 	// 1. A home of our own. Everything agent-go persists — agentgo.db with
 	//    sessions, checkpoints and plans, and the file memory — lives here.
+	//    Pass it via Builder.WithHome(home) without mutating AGENTGO_HOME.
 	home, err := os.MkdirTemp("", "agentgo-integration-*")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer os.RemoveAll(home)
-	os.Setenv("AGENTGO_HOME", home)
 
 	// 2. The model, with its built-in search declared if it has one.
 	llm, err := pool.NewClient("main", baseURL, key, model)
@@ -79,6 +79,7 @@ func main() {
 
 	// 3. The agent, with memory. "file" needs no embedder and no server.
 	svc, err := agent.New("assistant").
+		WithHome(home).
 		WithLLM(llm).
 		WithMemory(agent.WithMemoryStoreType("file")).
 		Build()

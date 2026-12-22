@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"log"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -96,14 +95,16 @@ type SkillsConfig struct {
 }
 
 // ============================================================
-// Builder - chainable configuration without explicit Build()
+// Builder - chainable configuration for constructing a Service
 // ============================================================
 
-// Builder allows chainable agent configuration.
-// Assign to (*Service, error) to build - no explicit Build() needed!
+// Builder configures and constructs an agent Service via chainable With*
+// methods followed by Build().
 type Builder struct {
 	name               string
 	agentgoCfg         *config.Config
+	home               string
+	inMemory           bool
 	dbPath             string
 	systemPrompt       string
 	debug              bool
@@ -142,6 +143,7 @@ type Builder struct {
 	decisionEngine       decision.Engine
 	decisionConfidence   float64
 	modelRouter          ModelRouter
+	modelRoutes          []ModelRoute
 	taskStore            TaskStore
 	enableSkills         bool
 	skillsPaths          []string
@@ -215,8 +217,8 @@ func New(name string) *Builder {
 	}
 }
 
-// WithRAG enables RAG processor
-func (b *Builder) WithRAG(opts ...AgentGoption) *Builder {
+// WithRAG enables RAG processor.
+func (b *Builder) WithRAG(opts ...RAGOption) *Builder {
 	b.enableRAG = true
 	cfg := RAGConfig{}
 	for _, opt := range opts {
@@ -349,12 +351,13 @@ func (b *Builder) WithModelRouter(router ModelRouter) *Builder {
 // never heard of your bill. Fewer than two usable routes is not a choice and
 // nothing is asked.
 //
-// Call it after WithDecisionEngine; with no engine attached it does nothing.
+// May be called in any order relative to WithDecisionEngine; if no decision
+// engine is attached by Build time, the routes have no effect.
 func (b *Builder) WithModelRoutes(routes ...ModelRoute) *Builder {
-	if b.decisionEngine == nil || len(routes) < 2 {
+	if len(routes) < 2 {
 		return b
 	}
-	b.modelRouter = NewDecisionRouter(b.decisionEngine, b.decisionConfidence, routes...)
+	b.modelRoutes = append([]ModelRoute(nil), routes...)
 	return b
 }
 
@@ -377,6 +380,23 @@ func (b *Builder) WithSkills(opts ...SkillsOption) *Builder {
 		opt(&cfg)
 	}
 	b.skillsPaths = cfg.Paths
+	return b
+}
+
+// WithHome sets the AgentGo home directory for this Service (where agentgo.db,
+// file memories, skills, and workspace live) without modifying the process-wide
+// AGENTGO_HOME environment variable. Safe for parallel tests and multi-service
+// processes.
+func (b *Builder) WithHome(dir string) *Builder {
+	b.home = strings.TrimSpace(dir)
+	return b
+}
+
+// WithInMemory configures the Service to use an in-memory SQLite store and
+// avoid touching ~/.agentgo on disk. Ideal for ephemeral agents, CLI tools,
+// and unit tests. Pair with WithLLM(...) to run with zero local configuration.
+func (b *Builder) WithInMemory() *Builder {
+	b.inMemory = true
 	return b
 }
 
@@ -637,7 +657,7 @@ func (b *Builder) WithTools(tools ...*Tool) *Builder {
 	return b
 }
 
-// Build constructs the Service. Called automatically on assignment.
+// Build constructs and returns the configured Service.
 func (b *Builder) Build() (*Service, error) {
 	if b.svc != nil || b.err != nil {
 		return b.svc, b.err
@@ -646,17 +666,35 @@ func (b *Builder) Build() (*Service, error) {
 	return b.svc, b.err
 }
 
+func (b *Builder) builderLogger() *slog.Logger {
+	if b.logger != nil {
+		return b.logger
+	}
+	return agentgolog.WithModule("agent.builder")
+}
+
 func (b *Builder) build() (*Service, error) {
 	if b.name == "" {
 		return nil, fmt.Errorf("agent name is required")
 	}
+	blog := b.builderLogger()
 
 	agentgoCfg := b.agentgoCfg
 	var err error
 	if agentgoCfg == nil {
-		agentgoCfg, err = config.Load()
-		if err != nil {
-			return nil, fmt.Errorf("failed to load config: %w", err)
+		switch {
+		case b.inMemory && b.home == "":
+			agentgoCfg = config.NewInMemory()
+		case b.home != "":
+			agentgoCfg, err = config.LoadFromHome(b.home)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load config from home %q: %w", b.home, err)
+			}
+		default:
+			agentgoCfg, err = config.Load()
+			if err != nil {
+				return nil, fmt.Errorf("failed to load config: %w", err)
+			}
 		}
 	}
 
@@ -676,16 +714,17 @@ func (b *Builder) build() (*Service, error) {
 		}
 	}
 
-	// Determine Embedder service: use custom if provided, otherwise try global pool
+	// Determine Embedder service: use custom if provided; otherwise only probe
+	// the global pool when a feature that can use an embedder (RAG or Memory)
+	// is enabled. This avoids touching global pool state or emitting noisy logs
+	// for lightweight services built with WithLLM.
 	var embedSvc domain.Embedder
 	if b.embedService != nil {
 		embedSvc = b.embedService
-	} else {
-		// Try to get embedder from global pool (may not be available)
+	} else if !b.inMemory && (b.enableRAG || b.enableMemory) {
 		globalPool := poolsvc.Global()
-		// Only initialize if not already initialized (when custom LLM was provided)
 		if err := globalPool.Initialize(context.Background(), agentgoCfg); err != nil {
-			log.Printf("[INFO] Embedding service not available: %v", err)
+			blog.Debug("embedding service not available", "error", err)
 		} else if emb, err := globalPool.GetEmbeddingService(context.Background()); err == nil {
 			embedSvc = emb
 		}
@@ -712,11 +751,11 @@ func (b *Builder) build() (*Service, error) {
 		}
 		mcpSvc, err = mcp.NewService(mcpCfg, llmSvc)
 		if err != nil {
-			log.Printf("[WARN] Failed to create MCP service: %v", err)
+			blog.Warn("failed to create MCP service", "error", err)
 		} else {
 			if !b.mcpBackground {
 				if startErr := mcpSvc.StartServers(context.Background(), nil); startErr != nil {
-					log.Printf("[WARN] Failed to start MCP servers: %v", startErr)
+					blog.Warn("failed to start MCP servers", "error", startErr)
 				}
 			}
 			mcpAdapter = &mcpToolAdapter{service: mcpSvc}
@@ -742,7 +781,7 @@ func (b *Builder) build() (*Service, error) {
 	var ragProcessor domain.Processor
 	if b.enableRAG {
 		if embedSvc == nil {
-			log.Printf("[WARN] RAG requires embedding model, but none available. RAG disabled.")
+			blog.Warn("RAG requires an embedding model, but none is available; RAG disabled")
 		} else {
 			ragProcessor, err = b.buildRAGProcessor(agentgoCfg, embedSvc, llmSvc, memSvc)
 			if err != nil {
@@ -763,9 +802,13 @@ func (b *Builder) build() (*Service, error) {
 	// DB Path
 	dbPath := b.dbPath
 	if dbPath == "" {
-		dbPath = agentgoCfg.AgentDBPath()
+		if b.inMemory {
+			dbPath = ":memory:"
+		} else {
+			dbPath = agentgoCfg.AgentDBPath()
+		}
 	}
-	if b.toolPolicy.Default == "" && len(b.toolPolicy.Rules) == 0 {
+	if dbPath != ":memory:" && b.toolPolicy.Default == "" && len(b.toolPolicy.Rules) == 0 {
 		if db, dbErr := store.NewAgentGoDB(dbPath); dbErr == nil {
 			if resources, resErr := db.ListResources(); resErr == nil {
 				b.toolPolicy = ToolExecutionPolicyFromResources(resources)
@@ -918,6 +961,8 @@ func (b *Builder) build() (*Service, error) {
 	}
 	if b.modelRouter != nil {
 		svc.modelRouter = b.modelRouter
+	} else if b.decisionEngine != nil && len(b.modelRoutes) >= 2 {
+		svc.modelRouter = NewDecisionRouter(b.decisionEngine, b.decisionConfidence, b.modelRoutes...)
 	}
 	if b.planStore != nil {
 		svc.SetPlanStore(b.planStore)
@@ -1120,7 +1165,7 @@ func (b *Builder) buildMemoryService(agentgoCfg *config.Config, embedSvc domain.
 	memPath = normalizeFileMemoryPath(storeType, memPath, agentgoCfg)
 
 	if agentgolog.IsDebug() {
-		log.Printf("[DEBUG] Memory: storeType=%s, memPath=%s, embedSvc=%v", storeType, memPath, embedSvc != nil)
+		b.builderLogger().Debug("configuring memory service", "store_type", storeType, "mem_path", memPath, "has_embedder", embedSvc != nil)
 	}
 
 	// Seam 1: an injected instance wins over every kind of lookup.
@@ -1330,7 +1375,12 @@ func (b *Builder) buildSkillsService(agentgoCfg *config.Config) (*skills.Service
 // Option types for nested configuration
 // ============================================================
 
-// AgentGoption modifies RAGConfig
+// RAGOption modifies RAGConfig when configuring Builder.WithRAG.
+type RAGOption = AgentGoption
+
+// AgentGoption modifies RAGConfig.
+//
+// Deprecated: Use RAGOption instead.
 type AgentGoption func(*RAGConfig)
 
 // MCPOption modifies MCPConfig

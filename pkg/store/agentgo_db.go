@@ -25,13 +25,23 @@ type AgentGoDB struct {
 	dbPath string
 }
 
+func isInMemorySQLitePath(dbPath string) bool {
+	if dbPath == ":memory:" {
+		return true
+	}
+	return strings.HasPrefix(dbPath, "file:") && strings.Contains(dbPath, "mode=memory")
+}
+
 // NewAgentGoDB creates a new unified database for AgentGo
 func NewAgentGoDB(dbPath string) (*AgentGoDB, error) {
+	inMemory := isInMemorySQLitePath(dbPath)
 	// Create the parent directory so callers can pass e.g. "./data/agentgo.db"
 	// without pre-creating ./data (avoids a silent CANTOPEN at open time).
-	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create database directory %q: %w", dir, err)
+	if !inMemory {
+		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("failed to create database directory %q: %w", dir, err)
+			}
 		}
 	}
 	db, err := sql.Open("sqlite", dbPath)
@@ -42,7 +52,7 @@ func NewAgentGoDB(dbPath string) (*AgentGoDB, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
-	if err := configureSQLiteDB(db); err != nil {
+	if err := configureSQLiteDB(db, inMemory); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to configure sqlite: %w", err)
 	}
@@ -61,13 +71,15 @@ func NewAgentGoDB(dbPath string) (*AgentGoDB, error) {
 }
 
 // configureSQLiteDB sets up SQLite connection parameters
-func configureSQLiteDB(db *sql.DB) error {
+func configureSQLiteDB(db *sql.DB, inMemory bool) error {
 	_, err := db.Exec("PRAGMA busy_timeout=5000")
 	if err != nil {
 		return fmt.Errorf("failed to set busy timeout: %w", err)
 	}
-	if err := execSQLiteWithRetry(db, "PRAGMA journal_mode=WAL", 5, 100*time.Millisecond); err != nil {
-		return fmt.Errorf("failed to set WAL mode: %w", err)
+	if !inMemory {
+		if err := execSQLiteWithRetry(db, "PRAGMA journal_mode=WAL", 5, 100*time.Millisecond); err != nil {
+			return fmt.Errorf("failed to set WAL mode: %w", err)
+		}
 	}
 	_, err = db.Exec("PRAGMA synchronous=NORMAL")
 	if err != nil {

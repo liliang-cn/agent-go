@@ -29,29 +29,41 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
 	"github.com/liliang-cn/agent-go/v3/pkg/pool"
 )
 
+type WeatherArgs struct {
+	City string `json:"city" desc:"城市名称" required:"true"`
+}
+
 func main() {
-	llm, err := pool.NewClient("deepseek", "https://api.deepseek.com/v1", os.Getenv("DEEPSEEK_API_KEY"), "deepseek-v4-flash")
+	// 自动识别 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / DASHSCOPE_API_KEY /
+	// OLLAMA_MODEL / LLM_BASE_URL+LLM_MODEL；也可用 pool.NewDeepSeek / NewOpenAI / NewOllama / NewClient。
+	llm, err := pool.FromEnv()
 	if err != nil {
 		log.Fatal(err)
 	}
 
+	weather := agent.NewTool("get_weather", "查询当前天气",
+		func(ctx context.Context, a *WeatherArgs) (any, error) {
+			return map[string]any{"city": a.City, "temp_c": 22}, nil
+		},
+	).WithReadOnly(true)
+
 	svc, err := agent.New("assistant").
 		WithLLM(llm).
+		WithInMemory(). // 或用 WithHome(dir) 指定隔离的数据目录
 		WithPrompt("你是一个简洁的 Go 助手。").
-		WithMemory(agent.WithMemoryStoreType("file")).
+		WithTool(weather).
 		Build()
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer svc.Close()
 
-	reply, err := svc.Ask(context.Background(), "AgentGo 是什么？")
+	reply, err := svc.Ask(context.Background(), "成都现在天气怎么样？")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -65,25 +77,40 @@ func main() {
 | --- | --- | --- |
 | `svc.Ask(ctx, q)` | `(string, error)` | 一问一答 |
 | `svc.Chat(ctx, q)` | `*ExecutionResult` | 多轮，保留会话 |
-| `svc.Stream(ctx, q)` | `<-chan string` | 逐 token 输出 |
+| `svc.StreamIter(ctx, q, opts...)` | `iter.Seq2[string, error]` | 逐段流式输出（带错误传播） |
 | `svc.Run(ctx, goal, opts...)` | `*ExecutionResult` | 带工具和运行选项的目标 |
-| `svc.RunStream(ctx, goal)` / `RunStreamWithOptions` | `<-chan *Event` | 每一个运行时事件 |
+| `agent.RunTyped[T](ctx, svc, goal, opts...)` | `(T, error)` | 强类型结构化 JSON 输出并直接反序列化为 `T` |
+| `svc.RunStreamIter(ctx, goal, opts...)` / `RunStreamWithOptions` | `iter.Seq2[*Event, error]` / `<-chan *Event` | 每一个运行时事件 |
 | `svc.RunSegments(ctx, goal, LongRunConfig{...})` | `*LongRunResult` | 一个任务跨多次运行 |
 | `svc.Steer(sessionID, msg)` / `SteerRun(runID, msg)` | `bool` | 往正在跑的 run 里塞一条消息；没有在跑的返回 false |
 | `agent.NewStanding(svc, ...)` → `Add` / `Deliver` / `WakeNow` / `Status` | `*Standing` | 常驻职责：自己定时醒、按计划醒、事件唤醒、只读巡检 |
 
 把记忆、知识图谱、联网搜索、计划接进宿主程序：[docs/getting-started.md](docs/getting-started.md)。可运行示例，每个功能一个目录：[`examples/`](examples/)。
 
+### 无需真实 LLM 的确定性单测
+
+```go
+llm := agenttest.Script(
+	agenttest.CallTool("echo", map[string]any{"text": "hi"}),
+	agenttest.Answer("done"),
+)
+svc := agenttest.NewService(t, llm, func(b *agent.Builder) {
+	b.WithTool(agenttest.EchoTool())
+})
+res := agenttest.MustRun(t, svc, "say hi")
+```
+
 ## Builder 选项
 
 | 选项 | 作用 |
 | --- | --- |
 | `WithLLM(gen)` / `WithConfig(cfg)` | 模型，或一份列出 provider 的配置 |
+| `WithHome(dir)` / `WithInMemory()` | 隔离的 home 目录（不改 `AGENTGO_HOME` 环境变量），或零落盘纯内存模式 |
 | `WithPrompt(s)` / `WithSystemPrompt(s)` | 系统提示词 |
 | `WithMemory(opts...)` / `WithGraphMemory()` / `WithMemoryService(svc)` | 持久记忆；`store_type` 可选 file、cortex、memoryflow、graphflow、cortex-remote、mcp-memory、mem0、qdrant、meilisearch、weaviate、surrealdb，或用 `RegisterMemoryStore` 注册 |
-| `WithEmbedder(e)` / `WithRAG()` | 文档检索 |
+| `WithEmbedder(e)` / `WithRAG(opts...)` | 文档检索 |
 | `WithMCP(opts...)` / `WithSkills()` | MCP 服务器的工具；SKILL.md 工作流 |
-| `WithTool(s)(...)` / `AddToolWithMetadata` | 自定义工具；`ToolMetadata{ReadOnly, Destructive, OutputLimit, ...}` |
+| `WithTool(s)(agent.NewTool[T](...))` / `AddToolWithMetadata` | 基于 Go struct 的强类型工具或手写 schema 工具；`ToolMetadata{ReadOnly, Destructive, OutputLimit, ...}` |
 | `WithSubagents(specs...)` | 一个 `task(agent_name, prompt)` 工具 |
 | `WithSandbox(sb)` / `WithAutonomy(profile)` | 工具在哪里跑；轮数预算 |
 | `WithPlanStore(ps)` / `WithTaskStore(ts)` / `WithRunMemory(rm)` | 计划、任务、运行记忆的持久化 |
@@ -145,6 +172,7 @@ llm, err := pool.NewPool(pool.PoolConfig{
 
 ```text
 pkg/agent         agent、循环、工具、上下文、hooks/lints、会话、检查点、长任务
+pkg/agenttest     确定性的 ScriptedLLM 与单测辅助工具
 pkg/domain        共享类型与接口
 pkg/providers     OpenAI 兼容 provider、LLMPool
 pkg/pool          provider 池、token 计数、上下文窗口、内置联网搜索

@@ -1,6 +1,7 @@
 // Package agent provides the core agent primitives for AgentGo.
 // This file defines the Tool type and the ergonomic NewTool[T] generic constructor
 // that auto-generates a JSON Schema from a typed params struct.
+
 package agent
 
 import (

@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.90.0] - 2026-12-22
+
+### Added
+
+- **Isolated & In-Memory Agent Construction**: Added `Builder.WithHome(dir)` (`config.LoadFromHome`) for process-safe home directory isolation without mutating `AGENTGO_HOME`, and `Builder.WithInMemory()` (`config.NewInMemory` + SQLite `:memory:`) for zero-disk ephemeral agents and parallel tests.
+- **Provider Shorthands & Env Auto-Detection**: Added `pool.FromEnv()` and shorthand constructors (`pool.NewOpenAI`, `pool.NewDeepSeek`, `pool.NewAnthropic`, `pool.NewDashScope`, `pool.NewOllama`), plus package docs clarifying `pkg/pool`, `pkg/providers`, and `pkg/llm`.
+- **Error-Safe Streaming Iterators**: Added Go range-over-func `Service.StreamIter` (`iter.Seq2[string, error]`) and `Service.RunStreamIter` (`iter.Seq2[*Event, error]`) with clean cancellation on early loop exit and full error propagation.
+- **First-Class Testing Package (`pkg/agenttest`)**: Added deterministic `ScriptedLLM` (`Script`, `Answer`, `CallTool`, `CallTools`, `Fail`, `Rounds`, `LastMessages`, `ToolNames`), `NewService`, `MustRun`, and `EchoTool` for zero-network unit testing of agents and tools.
+- **Package Documentation & `RAGOption` Alias**: Added `pkg/agent/doc.go` (detaching internal file headers from package godoc), added `RAGOption` as an alias for deprecated `AgentGoption`, and refreshed `README.md`, `README_zh-CN.md`, `docs/getting-started.md`, `AGENTS.md`, `examples/quickstart`, and `examples/integration`.
+
+### Fixed
+
+- `Builder.WithModelRoutes` now resolves during `Build()`, eliminating silent no-op behavior when called before `WithDecisionEngine`.
+- `Builder.build()` now routes internal build diagnostics through `slog` (`WithLogger`) instead of stdlib `log.Printf`, and skips global pool initialization when `WithLLM` is supplied and no embedder is needed.
+- Removed unused `tool github.com/air-verse/air` from `go.mod` and tidied transitive dependencies.
+
 ## [3.87.0] - 2026-12-11
 
 ### Added

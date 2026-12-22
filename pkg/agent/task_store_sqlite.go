@@ -8,6 +8,7 @@
 // never collide (most entries are plain observations), and a non-NULL key
 // appended twice is answered with the original row's seq instead of a second
 // insert — which is the entire crash-retry story, expressed as one index.
+
 package agent
 
 import (

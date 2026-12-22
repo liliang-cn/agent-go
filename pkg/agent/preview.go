@@ -13,6 +13,7 @@
 // out. It deliberately calls the loop's own helpers rather than describing
 // them again: a preview that drifts from what the loop sends is worse than no
 // preview at all.
+
 package agent
 
 import (

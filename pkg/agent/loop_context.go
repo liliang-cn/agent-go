@@ -4,6 +4,7 @@
 // retrieval, task-scoped history filtering, the recent/older split, the skill
 // reminder, and compaction. The loop (runtime.go) drives; this file decides
 // what goes into the messages.
+
 package agent
 
 import (
